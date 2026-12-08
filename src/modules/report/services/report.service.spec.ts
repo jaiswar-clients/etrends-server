@@ -8,7 +8,6 @@ import { OrderDocument } from '@/db/schema/order/product-order.schema';
 import { CustomizationDocument } from '@/db/schema/order/customization.schema';
 import { LicenseDocument } from '@/db/schema/order/license.schema';
 import { AdditionalServiceDocument } from '@/db/schema/order/additional-service.schema';
-import { ProductDocument } from '@/db/schema/product.schema';
 import { ClientDocument } from '@/db/schema/client.schema';
 
 describe('ReportService', () => {
@@ -18,7 +17,6 @@ describe('ReportService', () => {
   let customizationModel: Model<CustomizationDocument>;
   let licenseModel: Model<LicenseDocument>;
   let additionalServiceModel: Model<AdditionalServiceDocument>;
-  let productModel: Model<ProductDocument>;
   let clientModel: Model<ClientDocument>;
   let loggerService: LoggerService;
 
@@ -83,7 +81,6 @@ describe('ReportService', () => {
     additionalServiceModel = module.get<Model<AdditionalServiceDocument>>(
       getModelToken('AdditionalService'),
     );
-    productModel = module.get<Model<ProductDocument>>(getModelToken('Product'));
     clientModel = module.get<Model<ClientDocument>>(getModelToken('Client'));
     loggerService = module.get<LoggerService>(LoggerService);
   });

@@ -174,18 +174,30 @@ export const makeFixtures = (m: HarnessModels) => {
       ...over,
     });
 
+  /** A string id as the ObjectId the raw collection stores in _id. */
+  const toObjectId = (id: unknown) =>
+    typeof id === 'string' ? new Types.ObjectId(id) : id;
+
   /** The stored document, bypassing Mongoose (no casting, soft-deleted rows included). */
   const raw = (model: { collection: any }, id: unknown) =>
-    model.collection.findOne({
-      _id: typeof id === 'string' ? new Types.ObjectId(id) : id,
-    });
+    model.collection.findOne({ _id: toObjectId(id) });
 
-  /** Soft delete exactly as mongoose-delete stores it. */
-  const softDelete = (model: { collection: any }, id: unknown) =>
-    model.collection.updateOne(
-      { _id: id },
+  /**
+   * Soft delete exactly as mongoose-delete stores it. Throws when no document
+   * has that id, so a typo cannot leave a test passing against an untouched row.
+   */
+  const softDelete = async (model: { collection: any }, id: unknown) => {
+    const result = await model.collection.updateOne(
+      { _id: toObjectId(id) },
       { $set: { deleted: true, deletedAt: new Date() } },
     );
+    if (result.matchedCount === 0) {
+      throw new Error(
+        `softDelete: no document with _id ${String(id)} in ${model.collection.collectionName}`,
+      );
+    }
+    return result;
+  };
 
   return {
     product,

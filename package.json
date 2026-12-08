@@ -13,10 +13,10 @@
     "start:debug": "nest start --debug --watch",
     "start:prod": "node dist/main",
     "lint": "eslint \"{src,apps,libs,test}/**/*.ts\" --fix",
-    "test": "jest --maxWorkers=4",
+    "test": "jest --maxWorkers=2",
     "test:watch": "jest --watch",
-    "test:unit": "jest --maxWorkers=4 --testPathIgnorePatterns '\\.int\\.spec\\.ts$'",
-    "test:int": "jest --maxWorkers=2 --testPathPattern '\\.int\\.spec\\.ts$'",
+    "test:unit": "jest --maxWorkers=4 --testPathIgnorePatterns '\\.int\\.spec\\.ts$' --",
+    "test:int": "jest --maxWorkers=2 --testRegex '\\.int\\.spec\\.ts$' --",
     "test:cov": "jest --coverage",
     "test:debug": "node --inspect-brk -r tsconfig-paths/register -r ts-node/register node_modules/.bin/jest --runInBand",
     "test:e2e": "jest --config ./test/jest-e2e.json",
@@ -24,6 +24,11 @@
     "backfill:pending-balance": "ts-node -r tsconfig-paths/register src/modules/order/scripts/backfill-pending-balance.ts",
     "migrate:payment-status": "ts-node -r tsconfig-paths/register src/modules/order/scripts/migrate-pending-to-to-be-created.ts",
     "migrate:standalone-terms": "ts-node -r tsconfig-paths/register src/modules/order/scripts/migrate-standalone-payment-terms.ts"
+  },
+  "config": {
+    "mongodbMemoryServer": {
+      "version": "8.0.34"
+    }
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.55.1",

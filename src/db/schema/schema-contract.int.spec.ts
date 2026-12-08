@@ -2,13 +2,14 @@ import { Types } from 'mongoose';
 import { useHarness } from '@test/support/harness';
 import { eventually, freezeToday, ist, istIso } from '@test/support/dates';
 
+// One in-memory MongoDB, shared by every test of this file.
+const h = useHarness();
+
 // The facts below are what every query in the app has to live with. Several
 // production bugs came from assuming the opposite (ObjectId where a string is
 // stored, a Date where an ISO string is stored). They run against the REAL
 // schemas, so a schema change that breaks one of them shows up here first.
 describe('stored shapes the whole app relies on', () => {
-  const h = useHarness();
-
   it('Order.client_id is a Mixed path: the string we save is the string stored, so a filter must match both forms', async () => {
     // Past bug: Mongo filters assumed ObjectId while production stores Order.client_id as a string
     const client = await h.fx.client();
@@ -111,8 +112,6 @@ describe('stored shapes the whole app relies on', () => {
 });
 
 describe('test harness', () => {
-  const h = useHarness();
-
   it('runs in India time, and freezeToday moves only the clock: timers and MongoDB keep working', async () => {
     expect(new Date(2026, 3, 1).toISOString()).toBe(istIso('2026-04-01')); // TZ is pinned by jest.global-setup.ts
     freezeToday('2026-12-09');
