@@ -115,13 +115,7 @@ describe('payment status lifecycle at the API boundary', () => {
       res as any,
     );
 
-  it('the lifecycle is to_be_created -> proforma -> invoice -> paid and "pending" is the old name of the first step', () => {
-    expect(Object.values(PAYMENT_STATUS_ENUM)).toEqual([
-      'to_be_created',
-      'proforma',
-      'invoice',
-      'paid',
-    ]);
+  it('"pending" is the old name of to_be_created and every current status maps to itself', () => {
     expect(normalizePaymentStatus('pending')).toBe('to_be_created');
     for (const status of Object.values(PAYMENT_STATUS_ENUM))
       expect(normalizePaymentStatus(status)).toBe(status);

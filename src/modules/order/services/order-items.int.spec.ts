@@ -178,6 +178,103 @@ describe('Licences, customizations and additional services (OrderService)', () =
     ).toMatchObject({ percentage: 10, amount: 3_000 });
   });
 
+  it('an add-on sent without an AMC percentage adds its cost to the AMC total and nothing to the AMC amount', async () => {
+    // Rule: the AMC percentage of a line item defaults to 0
+    const { product, order, amc } = await seed();
+
+    const licence = await h.orderService.addLicense(String(order._id), {
+      product_id: String(product._id),
+      cost_per_license: 100,
+      total_license: 2,
+      purchase_date: istIso('2026-09-01'),
+    } as any);
+    const customization = await h.orderService.addCustomization(
+      String(order._id),
+      {
+        product_id: String(product._id),
+        cost: 3_000,
+        modules: [],
+        title: 'Report pack',
+        type: 'report',
+        purchased_date: istIso('2026-09-01'),
+      } as any,
+    );
+    const service = await h.orderService.addAdditionalService(
+      String(order._id),
+      {
+        product_id: String(product._id),
+        name: 'Training',
+        date: { start: istIso('2026-11-01'), end: istIso('2026-11-05') },
+        cost: 2_000,
+        payment_status: 'to_be_created',
+      } as any,
+    );
+
+    expect(await amcTotals(amc)).toEqual([1_005_200, 200_000]); // + 200 + 3,000 + 2,000 on the cost, + 0 on the AMC amount
+    for (const [model, doc] of [
+      [h.models.license, licence],
+      [h.models.customization, customization],
+      [h.models.additionalService, service],
+    ] as const) {
+      expect((await h.fx.raw(model, doc._id)).amc_rate).toMatchObject({
+        percentage: 0,
+        amount: 0,
+      });
+    }
+  });
+
+  describe('an order that has no AMC', () => {
+    const seedWithoutAmc = async () => {
+      const product = await h.fx.product();
+      const client = await h.fx.client();
+      const order = await h.fx.order(client, { products: [product._id] });
+      return { product, order };
+    };
+
+    it('a licence or a customization is refused with a server error and is not listed on the order', async () => {
+      h.allowErrors(); // the service logs the refusal
+      const { product, order } = await seedWithoutAmc();
+
+      await expect(
+        h.orderService.addLicense(String(order._id), licenceBody(product) as any),
+      ).rejects.toMatchObject({ status: 500 });
+      await expect(
+        h.orderService.addCustomization(String(order._id), {
+          product_id: String(product._id),
+          cost: 1_000,
+          modules: [],
+          title: 'Report pack',
+          type: 'report',
+          purchased_date: istIso('2026-09-01'),
+        } as any),
+      ).rejects.toMatchObject({ status: 500 });
+
+      const owner = await h.fx.raw(h.models.order, order._id);
+      expect(owner.licenses ?? []).toEqual([]);
+      expect(owner.customizations ?? []).toEqual([]);
+    });
+
+    it('an additional service is still added and listed on the order: only the AMC roll-up is skipped', async () => {
+      const { product, order } = await seedWithoutAmc();
+
+      const service = await h.orderService.addAdditionalService(
+        String(order._id),
+        {
+          product_id: String(product._id),
+          name: 'Consulting',
+          date: { start: istIso('2026-11-01'), end: istIso('2026-11-05') },
+          cost: 1_000,
+          payment_status: 'to_be_created',
+        } as any,
+      );
+
+      const owner = await h.fx.raw(h.models.order, order._id);
+      expect(owner.additional_services.map(String)).toEqual([
+        String(service._id),
+      ]);
+    });
+  });
+
   it('deleting a licence or a customization takes its cost back out of the AMC and removes its files', async () => {
     const { product, order, amc } = await seed();
     for (const key of ['k___po.pdf', 'k___inv.pdf', 'k___keep.pdf'])

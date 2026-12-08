@@ -93,6 +93,22 @@ describe('AMC payments job (OrderService.updateAMCPayments)', () => {
     });
   });
 
+  it('skips an AMC whose order no longer exists instead of failing the run', async () => {
+    const { order } = await seed([
+      h.fx.amcPayment('2025-04-01', '2026-04-01', 'paid', 200_000),
+    ]);
+    await h.models.order.collection.deleteOne({ _id: order._id });
+
+    const result = await h.orderService.updateAMCPayments();
+
+    expect(result).toMatchObject({
+      processed: 1,
+      updated: 0,
+      skipped: 1,
+      errors: 0,
+    });
+  });
+
   it('follows the cycle length of the client (3 months)', async () => {
     const { amc } = await seed(
       [h.fx.amcPayment('2026-06-01', '2026-09-01', 'paid', 50_000)],
