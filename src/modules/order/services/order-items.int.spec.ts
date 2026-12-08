@@ -210,4 +210,42 @@ describe('Licences, customizations and additional services (OrderService)', () =
     expect(owner.licenses).toEqual([]);
     expect(owner.customizations).toEqual([]);
   });
+
+  it('deleting an additional service takes only its own cost and AMC amount out of the AMC, unlinks it from the order and removes its files', async () => {
+    const { product, order, amc } = await seed();
+    for (const key of ['k___svc_po.pdf', 'k___svc_doc.pdf', 'k___keep.pdf'])
+      fs.writeFileSync(path.join(h.filesDir, key), 'x');
+    const serviceBody = (over: any = {}) => ({
+      product_id: String(product._id),
+      name: 'On-site training',
+      date: { start: istIso('2026-11-01'), end: istIso('2026-11-05') },
+      payment_status: 'to_be_created',
+      ...over,
+    });
+    const doomed = await h.orderService.addAdditionalService(
+      String(order._id),
+      serviceBody({
+        cost: 30_000,
+        amc_percentage: 10,
+        purchase_order_document: 'http://api.test/v1/files/k___svc_po.pdf',
+        service_document: 'k___svc_doc.pdf',
+      }) as any,
+    );
+    const kept = await h.orderService.addAdditionalService(
+      String(order._id),
+      serviceBody({ name: 'Hosting', cost: 20_000, amc_percentage: 5 }) as any,
+    );
+    expect(await amcTotals(amc)).toEqual([1_050_000, 204_000]); // + 30,000 / 3,000 and 20,000 / 1,000
+
+    await h.orderService.deleteAdditionalServiceById(String(doomed._id));
+
+    expect(await amcTotals(amc)).toEqual([1_020_000, 201_000]); // only the deleted service's share is gone
+    expect(await h.fx.raw(h.models.additionalService, doomed._id)).toBeNull();
+    expect(await h.fx.raw(h.models.additionalService, kept._id)).not.toBeNull();
+    const owner = await h.fx.raw(h.models.order, order._id);
+    expect(owner.additional_services.map(String)).toEqual([String(kept._id)]);
+    expect(fs.existsSync(path.join(h.filesDir, 'k___svc_po.pdf'))).toBe(false);
+    expect(fs.existsSync(path.join(h.filesDir, 'k___svc_doc.pdf'))).toBe(false);
+    expect(fs.existsSync(path.join(h.filesDir, 'k___keep.pdf'))).toBe(true);
+  });
 });

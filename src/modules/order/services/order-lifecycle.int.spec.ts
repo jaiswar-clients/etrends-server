@@ -262,6 +262,54 @@ describe('Orders: create, edit, cancel, delete (OrderService)', () => {
       });
       expect(after[0]).toEqual(before[0]);
     });
+
+    it('a field sent as undefined keeps the stored value: marking a payment paid without a received date does not wipe the one on file', async () => {
+      const client = await h.fx.client();
+      const order = await h.fx.order(client);
+      const amc = await h.fx.amc(client, order, [
+        h.fx.amcPayment('2026-04-01', '2027-04-01', 'invoice', 200_000, {
+          invoice_date: ist('2026-05-02'),
+          received_date: ist('2026-06-15'),
+        }),
+      ]);
+      const [before] = (await storedAmc(amc._id)).payments;
+
+      await h.orderService.updateAmcPaymentById(
+        String(amc._id),
+        String(before._id),
+        { status: 'paid', received_date: undefined } as any,
+      );
+
+      const [after] = (await storedAmc(amc._id)).payments;
+      expect(after).toMatchObject({
+        status: 'paid',
+        received_date: ist('2026-06-15'), // kept
+        invoice_date: ist('2026-05-02'),
+      });
+    });
+
+    it('a field sent as null is cleared: the stored value becomes null', async () => {
+      const client = await h.fx.client();
+      const order = await h.fx.order(client);
+      const amc = await h.fx.amc(client, order, [
+        h.fx.amcPayment('2026-04-01', '2027-04-01', 'invoice', 200_000, {
+          invoice_date: ist('2026-05-02'),
+          received_date: ist('2026-06-15'),
+        }),
+      ]);
+      const [before] = (await storedAmc(amc._id)).payments;
+
+      await h.orderService.updateAmcPaymentById(
+        String(amc._id),
+        String(before._id),
+        { invoice_date: null } as any,
+      );
+
+      const [after] = (await storedAmc(amc._id)).payments;
+      expect(after.invoice_date).toBeNull(); // cleared on purpose
+      expect(after.received_date).toEqual(ist('2026-06-15')); // untouched
+      expect(after._id).toEqual(before._id);
+    });
   });
 
   describe('cancelOrder', () => {
