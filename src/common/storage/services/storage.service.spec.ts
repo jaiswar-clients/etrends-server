@@ -1,15 +1,25 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { toFileKey } from '@/utils/file-key';
 import { StorageService } from './storage.service';
+
+const ROUND_TRIP_KEYS = [
+  'k___WNS-LARS&-LICM.pdf',
+  'k___a#b.pdf',
+  'k___100%.pdf',
+  'k___(1) é.pdf',
+];
 
 describe('StorageService.get', () => {
   let dir: string;
+  let siblingDir: string;
   let service: StorageService;
 
   beforeEach(() => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'files-'));
-    for (const name of ['k___po.pdf', 'k___WNS-LARS&-LICM.pdf', 'k___a#b.pdf']) {
+    siblingDir = fs.mkdtempSync(path.join(os.tmpdir(), 'files-sibling-'));
+    for (const name of ['k___po.pdf', ...ROUND_TRIP_KEYS]) {
       fs.writeFileSync(path.join(dir, name), 'x');
     }
     const config = {
@@ -20,15 +30,31 @@ describe('StorageService.get', () => {
     service = new StorageService(config as any, logger as any);
   });
 
-  afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
+  afterEach(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(siblingDir, { recursive: true, force: true });
+  });
 
   it('builds an encoded API URL for a stored key', () => {
-    expect(service.get('k___po.pdf')).toBe('http://api.test/v1/files/k___po.pdf');
-    expect(service.get('k___a#b.pdf')).toBe('http://api.test/v1/files/k___a%23b.pdf');
+    expect(service.get('k___po.pdf')).toBe(
+      'http://api.test/v1/files/k___po.pdf',
+    );
+    expect(service.get('k___a#b.pdf')).toBe(
+      'http://api.test/v1/files/k___a%23b.pdf',
+    );
     expect(service.get('k___WNS-LARS&-LICM.pdf')).toBe(
       'http://api.test/v1/files/k___WNS-LARS%26-LICM.pdf',
     );
   });
+
+  it.each(ROUND_TRIP_KEYS)(
+    'round-trips the key through the link: %s',
+    (key) => {
+      const link = service.get(key);
+      expect(link).not.toBeNull();
+      expect(toFileKey(link)).toBe(key);
+    },
+  );
 
   it('re-anchors a legacy frontend URL to the API when the file exists', () => {
     expect(service.get('http://10.0.77.201:3000/v1/files/k___po.pdf')).toBe(
@@ -36,9 +62,43 @@ describe('StorageService.get', () => {
     );
   });
 
-  it('returns null for a missing file or a key that escapes the folder', () => {
+  it('returns null for a missing file, also behind a legacy URL', () => {
     expect(service.get('k___missing.pdf')).toBeNull();
+    expect(
+      service.get('http://10.0.77.201:3000/v1/files/k___gone.pdf'),
+    ).toBeNull();
+  });
+
+  it('returns null for an empty key', () => {
+    expect(service.get('')).toBeNull();
+    expect(service.get('http://h/v1/files/')).toBeNull();
+  });
+
+  it('returns null when the path is not a regular file', () => {
+    fs.mkdirSync(path.join(dir, 'k___folder'));
+    expect(service.get('k___folder')).toBeNull();
+    expect(service.get('.')).toBeNull();
+  });
+
+  it('returns null for a key that escapes the folder', () => {
+    // A real file one level up, in a sibling folder, reachable via ../
+    const sibling = path.basename(siblingDir);
+    fs.writeFileSync(path.join(siblingDir, 'secret.txt'), 'x');
+    expect(fs.existsSync(path.join(dir, '..', sibling, 'secret.txt'))).toBe(
+      true,
+    );
+
+    expect(
+      service.get(`http://x/v1/files/..%2F${sibling}%2Fsecret.txt`),
+    ).toBeNull();
+    expect(service.get(`../${sibling}/secret.txt`)).toBeNull();
     expect(service.get('http://x/v1/files/..%2F..%2Fetc%2Fpasswd')).toBeNull();
+  });
+
+  it('returns null for a key containing a backslash', () => {
+    fs.writeFileSync(path.join(dir, 'k___a\\b.pdf'), 'x');
+    expect(service.get('k___a\\b.pdf')).toBeNull();
+    expect(service.get('http://x/v1/files/k___a%5Cb.pdf')).toBeNull();
   });
 
   it('returns foreign absolute URLs unchanged', () => {

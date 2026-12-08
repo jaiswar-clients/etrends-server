@@ -28,6 +28,9 @@ export class StorageService {
     // Stored references may be absolute URLs (legacy rows, wrong APP_URL):
     // use only the key after /v1/files/. Other absolute URLs stay as they are.
     const key = toFileKey(filename);
+    if (!key) {
+      return null;
+    }
     if (/^https?:\/\//i.test(key)) {
       return key;
     }
@@ -37,7 +40,7 @@ export class StorageService {
     }
 
     const filePath = path.join(this.filesPath, key);
-    if (!fs.existsSync(filePath)) {
+    if (!this.isRegularFile(filePath)) {
       return null;
     }
 
@@ -47,6 +50,14 @@ export class StorageService {
     );
 
     return `${appUrl}/v1/files/${encodeURIComponent(key)}`;
+  }
+
+  private isRegularFile(filePath: string): boolean {
+    try {
+      return fs.existsSync(filePath) && fs.statSync(filePath).isFile();
+    } catch {
+      return false;
+    }
   }
 
   delete(filename: string): void {
