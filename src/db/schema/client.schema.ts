@@ -87,6 +87,13 @@ export class Client extends Document {
   @Prop({ type: String, default: '' })
   remark: string;
 
+  /**
+   * Date the client stopped being active. Data dated before it stays visible
+   * and counted; data on or after it is excluded (see inactive-rule.ts).
+   */
+  @Prop({ type: Date, default: null })
+  inactive_date?: Date | null;
+
   // add array of amc ids
   @Prop({
     type: [

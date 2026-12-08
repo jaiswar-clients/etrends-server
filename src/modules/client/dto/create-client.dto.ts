@@ -1,4 +1,5 @@
 import {
+  IsDate,
   IsEmail,
   IsEnum,
   IsNotEmpty,
@@ -72,6 +73,11 @@ export class CreateNewClientDto {
   @IsOptional()
   @IsString()
   remark?: string;
+
+  @IsOptional()
+  @Type(() => Date)
+  @IsDate()
+  inactive_date?: Date | null;
 
   @IsOptional()
   @IsString()

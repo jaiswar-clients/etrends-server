@@ -13,6 +13,21 @@ import { ORDER_STATUS_ENUM } from '@/common/types/enums/order.enum';
 import { Types } from 'mongoose';
 import { Reminder, ReminderDocument } from '@/db/schema/reminders/reminder.schema';
 import { License, LicenseDocument } from '@/db/schema/order/license.schema';
+import {
+  Customization,
+  CustomizationDocument,
+} from '@/db/schema/order/customization.schema';
+import {
+  AdditionalService,
+  AdditionalServiceDocument,
+} from '@/db/schema/order/additional-service.schema';
+import {
+  clientInactiveDatesOf,
+  inactiveSince,
+  isInactiveOn,
+  refKey,
+  toValidDate,
+} from '@/modules/order/utils/inactive-rule';
 
 /** Auditor (license) count: base = licenses_with_base_price on new orders, additional = licenses bought later. */
 export interface IAuditorCount {
@@ -58,6 +73,10 @@ export class ClientService {
     @InjectModel(License.name)
     private licenseModel: SoftDeleteModel<LicenseDocument>,
     private loggerService: LoggerService,
+    @InjectModel(Customization.name)
+    private customizationModel: SoftDeleteModel<CustomizationDocument>,
+    @InjectModel(AdditionalService.name)
+    private additionalServiceModel: SoftDeleteModel<AdditionalServiceDocument>,
   ) {}
 
   /**
@@ -144,6 +163,166 @@ export class ClientService {
       );
     }
     return result;
+  }
+
+  /**
+   * Clients that are inactive today (ids as strings). A client is inactive when
+   * its Inactive Date is today or earlier, or when it has orders and every one
+   * of them is inactive today. A client without orders, or with an order that
+   * has no status, is active; so is a client whose orders only become inactive
+   * on a future date.
+   */
+  async getInactiveClientIds(now: Date = new Date()): Promise<Set<string>> {
+    const [clients, orders] = await Promise.all([
+      this.clientModel
+        .find({ inactive_date: { $ne: null } })
+        .select('inactive_date')
+        .lean(),
+      this.orderModel
+        .find({})
+        .select('client_id status status_logs cancelled_at')
+        .lean(),
+    ]);
+
+    const inactive = new Set<string>();
+    for (const [clientId, date] of clientInactiveDatesOf(clients as any[])) {
+      if (date <= now) inactive.add(clientId);
+    }
+
+    const withOrders = new Set<string>();
+    const withActiveOrder = new Set<string>();
+    for (const order of orders as any[]) {
+      if (!order.client_id) continue;
+      const clientId = refKey(order.client_id);
+      withOrders.add(clientId);
+      if (!isInactiveOn(inactiveSince(order), now)) withActiveOrder.add(clientId);
+    }
+    for (const clientId of withOrders) {
+      if (!withActiveOrder.has(clientId)) inactive.add(clientId);
+    }
+    return inactive;
+  }
+
+  /**
+   * Clients with activity in a financial year (April to March): a client
+   * created in it (a new client without orders is Active by rule and must
+   * show), an order purchased in it, an order payment term invoiced in it, a
+   * standalone licence / customization / additional service dated in it (its
+   * invoice date, a payment term's invoice date or its purchase date) or an AMC
+   * payment period overlapping it. This is not the Purchases FY filter, which
+   * works per order. Activity dated on or after the order's / client's
+   * inactive date does not count. Standalone items have no client_id: the
+   * client is the one of the item's order.
+   */
+  async getClientIdsInFY(financialYear: number): Promise<Set<string>> {
+    const fyStart = new Date(financialYear, 3, 1);
+    const fyEnd = new Date(financialYear + 1, 2, 31, 23, 59, 59);
+    // Raw collection reads (as the Purchases FY filter does): order_id is a
+    // string in old rows, and old rows keep their date in invoice_date,
+    // purchase_date (licences) or purchased_date (the others).
+    const standaloneItems = (model: { collection: any }): Promise<any[]> =>
+      model.collection
+        .find({ deleted: { $ne: true } })
+        .project({
+          order_id: 1,
+          invoice_date: 1,
+          purchase_date: 1,
+          purchased_date: 1,
+          'payment_terms.invoice_date': 1,
+        })
+        .toArray();
+    const [clients, orders, amcs, licenses, customizations, additionalServices] =
+      await Promise.all([
+        // Clients with an Inactive Date, or created in the FY
+        this.clientModel
+          .find({
+            $or: [
+              { inactive_date: { $ne: null } },
+              { createdAt: { $gte: fyStart, $lte: fyEnd } },
+            ],
+          })
+          .select('inactive_date createdAt')
+          .lean(),
+        this.orderModel
+          .find({})
+          .select(
+            'client_id status status_logs cancelled_at purchased_date payment_terms',
+          )
+          .lean(),
+        this.amcModel
+          .find({})
+          .select('client_id order_id payments')
+          .populate({ path: 'order_id', select: 'status status_logs cancelled_at' })
+          .lean(),
+        standaloneItems(this.licenseModel),
+        standaloneItems(this.customizationModel),
+        standaloneItems(this.additionalServiceModel),
+      ]);
+
+    const clientInactiveDates = clientInactiveDatesOf(clients as any[]);
+    const inFY = (date: Date | null) => !!date && date >= fyStart && date <= fyEnd;
+    // A row dated in the FY counts unless it is dated on or after the inactive date.
+    const countsInFY = (raw: unknown, since: Date | null) => {
+      const date = toValidDate(raw);
+      return inFY(date) && !isInactiveOn(since, date);
+    };
+    const clientIds = new Set<string>();
+    const orderById = new Map<string, any>();
+
+    // A client created in the FY counts, unless created on or after its Inactive Date
+    for (const client of clients as any[]) {
+      const since = clientInactiveDates.get(refKey(client._id)) ?? null;
+      if (countsInFY(client.createdAt, since)) {
+        clientIds.add(refKey(client._id));
+      }
+    }
+
+    for (const order of orders as any[]) {
+      orderById.set(refKey(order._id), order);
+      if (!order.client_id) continue;
+      const clientId = refKey(order.client_id);
+      if (clientIds.has(clientId)) continue;
+      const since = inactiveSince(order, clientInactiveDates.get(clientId));
+      const rowDates = [
+        order.purchased_date,
+        ...(order.payment_terms || []).map((term: any) => term?.invoice_date),
+      ];
+      if (rowDates.some((raw) => countsInFY(raw, since))) clientIds.add(clientId);
+    }
+
+    // Standalone licences / customizations / additional services have no
+    // client_id: the client is the one of the item's order (and so is the
+    // inactive date that applies).
+    for (const item of [...licenses, ...customizations, ...additionalServices]) {
+      const order = orderById.get(refKey(item.order_id));
+      if (!order?.client_id) continue;
+      const clientId = refKey(order.client_id);
+      if (clientIds.has(clientId)) continue;
+      const since = inactiveSince(order, clientInactiveDates.get(clientId));
+      const itemDates = [
+        item.invoice_date,
+        item.purchase_date,
+        item.purchased_date,
+        ...(item.payment_terms || []).map((term: any) => term?.invoice_date),
+      ];
+      if (itemDates.some((raw) => countsInFY(raw, since))) clientIds.add(clientId);
+    }
+
+    for (const amc of amcs as any[]) {
+      if (!amc.client_id) continue;
+      const clientId = refKey(amc.client_id);
+      if (clientIds.has(clientId)) continue;
+      const since = inactiveSince(amc.order_id, clientInactiveDates.get(clientId));
+      const overlapsFY = (amc.payments || []).some((payment: any) => {
+        const from = toValidDate(payment?.from_date);
+        const to = toValidDate(payment?.to_date);
+        return (
+          !!from && !!to && from <= fyEnd && to >= fyStart && !isInactiveOn(since, from)
+        );
+      });
+      if (overlapsFY) clientIds.add(clientId);
+    }
+    return clientIds;
   }
 
   async getAllClients(
@@ -241,7 +420,7 @@ export class ClientService {
       let orderIdsForFilter: Types.ObjectId[] | null = null;
 
       // Skip createdAt date filtering when financialYear is provided
-      // (FY filter uses first_order_date instead)
+      // (the FY filter uses getClientIdsInFY instead)
       if (!filters.financialYear) {
         if (parsedStartDate && parsedEndDate) {
           filterQuery.createdAt = {
@@ -383,27 +562,35 @@ export class ClientService {
         }
       }
 
-      // 6. Filter by status (active/inactive derived from orders)
-      let activeClientIds: Types.ObjectId[] = [];
+      // 6. Filter by status (active / inactive as of today, see getInactiveClientIds)
       if (filters.status && filters.status.trim() !== '') {
         const statuses = filters.status.split(',').map((s) => s.trim().toLowerCase());
-        // Only query active orders if we need to differentiate
-        if (statuses.includes('active') || statuses.includes('inactive')) {
-          activeClientIds = await this.orderModel
-            .find({ status: ORDER_STATUS_ENUM.ACTIVE })
-            .distinct('client_id');
-
-          const activeClientObjectIds = activeClientIds.map((id) =>
-            typeof id === 'string' ? new Types.ObjectId(id) : id,
-          );
-
-          if (statuses.includes('active') && !statuses.includes('inactive')) {
-            idConditions.push({ _id: { $in: activeClientObjectIds } });
-          } else if (statuses.includes('inactive') && !statuses.includes('active')) {
-            idConditions.push({ _id: { $nin: activeClientObjectIds } });
-          }
-          // If both, no additional _id filter needed
+        const wantsActive = statuses.includes('active');
+        const wantsInactive = statuses.includes('inactive');
+        // Both (or neither) selected: no additional _id filter needed
+        if (wantsActive !== wantsInactive) {
+          const inactiveClientObjectIds = [...(await this.getInactiveClientIds())]
+            .filter((id) => Types.ObjectId.isValid(id))
+            .map((id) => new Types.ObjectId(id));
+          idConditions.push({
+            _id: wantsActive
+              ? { $nin: inactiveClientObjectIds }
+              : { $in: inactiveClientObjectIds },
+          });
         }
+      }
+
+      // 7. Filter by financial year: clients with an order, invoice or AMC
+      // period in it (done in the query so paging and totals stay correct)
+      if (filters.financialYear) {
+        const clientIdsInFY = await this.getClientIdsInFY(filters.financialYear);
+        idConditions.push({
+          _id: {
+            $in: [...clientIdsInFY]
+              .filter((id) => Types.ObjectId.isValid(id))
+              .map((id) => new Types.ObjectId(id)),
+          },
+        });
       }
 
       // Merge _id conditions if any
@@ -450,7 +637,9 @@ export class ClientService {
       let clientQuery = this.clientModel
         .find(filterQuery)
         .sort({ createdAt: -1 })
-        .select('orders name industry createdAt parent_company_id client_id');
+        .select(
+          'orders name industry createdAt parent_company_id client_id inactive_date',
+        );
 
       // Apply pagination if not fetchAll
       if (!fetchAll) {
@@ -554,42 +743,18 @@ export class ClientService {
         }),
       );
 
-      // Filter by financial year (post-query, using first_order_date)
-      let filteredClients = transformedClients;
-      let fyFilteredTotal = transformedClients.length;
-      if (filters.financialYear) {
-        const fyStart = new Date(filters.financialYear, 3, 1);
-        const fyEnd = new Date(filters.financialYear + 1, 2, 31, 23, 59, 59);
-        filteredClients = transformedClients.filter((client) => {
-          if (!client.first_order_date) return false;
-          const firstOrder = new Date(client.first_order_date);
-          return firstOrder >= fyStart && firstOrder <= fyEnd;
-        });
-        fyFilteredTotal = filteredClients.length;
-      }
-
-      // When financialYear is active, paginate the filtered results in-memory
-      if (filters.financialYear && !fetchAll) {
-        const startIndex = (page - 1) * limit;
-        const endIndex = startIndex + limit;
-        filteredClients = filteredClients.slice(startIndex, endIndex);
-      }
-
       const result: any = {
-        clients: filteredClients,
+        clients: transformedClients,
       };
 
       // Add pagination info if not fetchAll
       if (!fetchAll) {
-        const actualTotal = filters.financialYear
-          ? fyFilteredTotal
-          : totalClients;
         result.pagination = {
-          total: actualTotal,
+          total: totalClients,
           page,
           limit,
-          pages: Math.ceil(actualTotal / limit),
-          hasNextPage: page < Math.ceil(actualTotal / limit),
+          pages: Math.ceil(totalClients / limit),
+          hasNextPage: page < Math.ceil(totalClients / limit),
           hasPreviousPage: page > 1,
         };
       }
@@ -1340,7 +1505,7 @@ export class ClientService {
 
         totalBalance += orderTotalValue - receivedPayments;
 
-        if (amc.payments.length > 1) {
+        if (amc?.payments?.length > 1) {
           // exclude first payment as it is free
           const amcPayments = amc.payments.slice(1);
           const totalPaidAmcs = amcPayments.filter(
@@ -1454,13 +1619,10 @@ export class ClientService {
         status: undefined,
       });
 
-      // Count clients with at least one active order
-      const activeClientIds = await this.orderModel
-        .find({ status: ORDER_STATUS_ENUM.ACTIVE })
-        .distinct('client_id');
-      const activeIdSet = new Set(activeClientIds.map((id) => id.toString()));
+      // Active = not inactive today (same rule as the list's status filter)
+      const inactiveIds = await this.getInactiveClientIds();
 
-      const active = clients.filter((c: any) => activeIdSet.has(c._id.toString())).length;
+      const active = clients.filter((c: any) => !inactiveIds.has(String(c._id))).length;
       const total = clients.length;
 
       return { active, inactive: total - active, total };
@@ -1507,7 +1669,7 @@ export class ClientService {
 
       const clients = await this.clientModel
         .find(query)
-        .select('name client_id industry createdAt orders')
+        .select('name client_id industry createdAt orders inactive_date')
         .lean();
 
       let filteredClients = clients
@@ -1645,31 +1807,37 @@ export class ClientService {
         );
       }
 
-      // 3. Delete all orders associated with this client
-      // This will cascade to Licenses, Customizations, and AdditionalServices (they have order_id references)
-      const orderIds = client.orders || [];
-      if (orderIds.length > 0) {
-        this.loggerService.log(
+      // 3. A client that still has orders cannot be deleted: that would wipe its
+      // orders, invoices and AMC history (this is what made old data "disappear").
+      // Orders link to the client by client_id (a string in old rows) and from
+      // the client's own orders list.
+      // client.orders is a Mixed array, so normalise its ids for the raw query.
+      const listedOrderIds = (client.orders || [])
+        .map((order: any) => refKey(order))
+        .filter((id: string) => Types.ObjectId.isValid(id))
+        .map((id: string) => new Types.ObjectId(id));
+      const orderCount = await this.orderModel.collection.countDocuments({
+        deleted: { $ne: true },
+        $or: [
+          { client_id: { $in: [clientId, new Types.ObjectId(clientId)] } },
+          { _id: { $in: listedOrderIds } },
+        ],
+      });
+      if (orderCount > 0) {
+        this.loggerService.warn(
           JSON.stringify({
-            message: 'deleteClient: Deleting associated orders',
+            message: 'deleteClient: Client still has orders, refusing to delete',
             clientId,
-            orderCount: orderIds.length,
+            orderCount,
           }),
         );
-        await this.orderModel.deleteMany({ _id: { $in: orderIds } });
+        throw new HttpException(
+          `This client still has ${orderCount} order(s). Delete those orders first, or set the client's Inactive Date / mark the orders inactive to keep their history.`,
+          HttpStatus.BAD_REQUEST,
+        );
       }
 
-      // 4. Delete all AMCs directly associated with this client (via client_id)
-      // Note: AMCs linked to orders will be deleted when orders are deleted
-      this.loggerService.log(
-        JSON.stringify({
-          message: 'deleteClient: Deleting AMCs associated with this client',
-          clientId,
-        }),
-      );
-      await this.amcModel.deleteMany({ client_id: new Types.ObjectId(clientId) });
-
-      // 5. Delete all reminders associated with this client
+      // 4. Delete all reminders associated with this client
       this.loggerService.log(
         JSON.stringify({
           message: 'deleteClient: Deleting associated reminders',
@@ -1678,7 +1846,7 @@ export class ClientService {
       );
       await this.reminderModel.deleteMany({ client_id: new Types.ObjectId(clientId) });
 
-      // 6. If client has a parent company, remove from parent's child_companies array
+      // 5. If client has a parent company, remove from parent's child_companies array
       if (client.parent_company_id) {
         this.loggerService.log(
           JSON.stringify({
@@ -1693,7 +1861,7 @@ export class ClientService {
         );
       }
 
-      // 7. Finally, delete the client
+      // 6. Finally, delete the client
       await this.clientModel.deleteById(clientId);
 
       this.loggerService.log(

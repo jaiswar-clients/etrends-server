@@ -11,6 +11,13 @@ import { Client, ClientDocument } from '@/db/schema/client.schema';
 import { AMC, AMCDocument, PAYMENT_STATUS_ENUM } from '@/db/schema/amc/amc.schema';
 import { normalizePaymentStatus } from '@/common/types/enums/order.enum';
 import {
+  clientInactiveDatesOf,
+  inactiveSince,
+  isInactiveOn,
+  loadClientInactiveDates,
+  refKey,
+} from '@/modules/order/utils/inactive-rule';
+import {
   IItemPaymentTerm,
   customizationBaseAmount,
   effectivePaymentTerms,
@@ -35,6 +42,10 @@ const toValidDate = (v: unknown): Date | null => {
   const d = new Date(v as any);
   return isNaN(d.getTime()) ? null : d;
 };
+
+/** Start year of the Indian financial year (Apr–Mar) holding a date; local time, like getFiscalYearRange. */
+const fiscalYearOf = (d: Date): number =>
+  d.getMonth() >= 3 ? d.getFullYear() : d.getFullYear() - 1;
 import {
   IRevenueDashboardResponse,
   IMonthlyRevenueBreakdown,
@@ -115,6 +126,35 @@ export class RevenueCalculatorService {
     if (status !== PAYMENT_STATUS_ENUM.TO_BE_CREATED && status !== PAYMENT_STATUS_ENUM.PROFORMA) return null;
     const purchase = toValidDate(purchaseDate);
     return purchase ? { date: purchase, basis: 'purchase' } : null;
+  }
+
+  /**
+   * Date that places an AMC payment in a period: its AMC period start
+   * (from_date). Exception: an invoice / paid payment whose invoice_date falls
+   * in a LATER financial year than its period (e.g. AMC Mar 2026 = FY25-26,
+   * invoiced Apr 2026 = FY26-27) is revenue of the invoice FY, placed by its
+   * invoice_date. Invoicing later in the same FY, invoicing in advance and
+   * proforma / to_be_created payments keep from_date.
+   */
+  amcRowDate(payment: {
+    status?: string;
+    from_date?: unknown;
+    invoice_date?: unknown;
+  }): { date: Date; basis: 'period' | 'invoice' } | null {
+    const from = toValidDate(payment?.from_date);
+    if (!from) return null;
+    const status = payment.status
+      ? normalizePaymentStatus(payment.status)
+      : undefined;
+    if (
+      status === PAYMENT_STATUS_ENUM.INVOICE ||
+      status === PAYMENT_STATUS_ENUM.PAID
+    ) {
+      const invoice = toValidDate(payment.invoice_date);
+      if (invoice && fiscalYearOf(invoice) > fiscalYearOf(from))
+        return { date: invoice, basis: 'invoice' };
+    }
+    return { date: from, basis: 'period' };
   }
 
   /**
@@ -416,13 +456,14 @@ export class RevenueCalculatorService {
   /**
    * Calculate AMC Revenue by period
    * EXCLUDES first payment (free maintenance period)
-   * EXCLUDES AMCs linked to inactive orders
+   * EXCLUDES payments dated on or after the order's / client's inactive date
    */
   async calculateAMCRevenue(
     startDate: Date,
     endDate: Date,
     filter: string = 'monthly',
   ): Promise<Map<string, number>> {
+    const clientInactiveDates = await loadClientInactiveDates(this.clientModel);
     // mongoose-delete overrides find() to auto-exclude deleted docs.
     // Use findWithDeleted() to include soft-deleted AMCs in revenue calculations.
     const amcs = await (this.amcModel as any)
@@ -440,10 +481,8 @@ export class RevenueCalculatorService {
         continue;
       }
 
-      // Skip AMCs linked to inactive orders
-      if (order?.status === 'inactive') {
-        continue;
-      }
+      // Payments dated on or after the order's / client's inactive date do not count
+      const since = inactiveSince(order, clientInactiveDates.get(refKey(amc.client_id)));
 
       const allPayments = amc.payments || [];
 
@@ -451,13 +490,13 @@ export class RevenueCalculatorService {
         // Only include paid or invoice payments in revenue
         if (payment.status !== PAYMENT_STATUS_ENUM.PAID && payment.status !== PAYMENT_STATUS_ENUM.INVOICE) continue;
 
-        const paymentFromDate = new Date(payment.from_date);
-
-        // Check if payment falls within date range
-        if (paymentFromDate < startDate || paymentFromDate > endDate) continue;
+        // AMC period start, or invoice date when invoiced in a later FY
+        const placed = this.amcRowDate(payment);
+        if (!placed || placed.date < startDate || placed.date > endDate) continue;
+        if (isInactiveOn(since, placed.date)) continue;
 
         const revenue = payment.amc_rate_amount || 0;
-        const period = this.getPeriodLabel(paymentFromDate, filter);
+        const period = this.getPeriodLabel(placed.date, filter);
         revenueByPeriod.set(period, (revenueByPeriod.get(period) || 0) + revenue);
       }
     }
@@ -597,7 +636,8 @@ export class RevenueCalculatorService {
    *
    * Every payment row is bucketed once (new sales by invoice_date, falling back
    * to the purchase / PO date for to_be_created / proforma rows without one;
-   * AMC by payment from_date) and counted cumulatively by status:
+   * AMC by amcRowDate: payment from_date, or invoice_date when invoiced in a
+   * later FY) and counted cumulatively by status:
    *   expected  = to_be_created + proforma + invoice + paid (everything scheduled)
    *   invoiced  = invoice + paid
    *   collected = paid
@@ -669,6 +709,7 @@ export class RevenueCalculatorService {
     const amcTotals = this.emptyCollectionTotals();
 
     if (includeAMC) {
+      const clientInactiveDates = await loadClientInactiveDates(this.clientModel);
       const amcs = await (this.amcModel as any).findWithDeleted()
         .populate({ path: 'order_id', model: 'Order' })
         .lean();
@@ -676,18 +717,18 @@ export class RevenueCalculatorService {
       for (const amc of amcs) {
         const order = amc.order_id as any;
 
-        // Skip AMCs linked to inactive orders
-        if (order?.status === 'inactive') continue;
+        // Payments dated on or after the order's / client's inactive date do not count
+        const since = inactiveSince(order, clientInactiveDates.get(refKey(amc.client_id)));
 
         // Include all payments (first payment is now paid AMC, not free period)
         for (const payment of amc.payments || []) {
-          if (!payment.from_date) continue;
-          const paymentFromDate = new Date(payment.from_date);
-          if (paymentFromDate < start || paymentFromDate > end) continue;
+          const placed = this.amcRowDate(payment);
+          if (!placed || placed.date < start || placed.date > end) continue;
+          if (isInactiveOn(since, placed.date)) continue;
           this.tallyCollection(
             amcByPeriod,
             amcTotals,
-            this.getPeriodLabel(paymentFromDate, filter),
+            this.getPeriodLabel(placed.date, filter),
             payment.amc_rate_amount || 0,
             payment.status,
           );
@@ -873,6 +914,7 @@ export class RevenueCalculatorService {
     }
 
     // AMC Details
+    const clientInactiveDates = await loadClientInactiveDates(this.clientModel);
     const amcs = await (this.amcModel as any).findWithDeleted()
       .populate('client_id')
       .populate({ path: 'order_id', model: 'Order' })
@@ -884,8 +926,8 @@ export class RevenueCalculatorService {
     for (const amc of amcs) {
       const order = amc.order_id as any;
 
-      // Skip AMCs linked to inactive orders
-      if (order?.status === 'inactive') continue;
+      // Payments dated on or after the order's / client's inactive date do not count
+      const since = inactiveSince(order, clientInactiveDates.get(refKey(amc.client_id)));
 
       // Include all payments (first payment is now paid AMC, not free period)
       const allPayments = amc.payments || [];
@@ -894,10 +936,9 @@ export class RevenueCalculatorService {
         // Only include paid or invoice payments in revenue
         if (payment.status !== PAYMENT_STATUS_ENUM.PAID && payment.status !== PAYMENT_STATUS_ENUM.INVOICE) continue;
 
-        const paymentFromDate = new Date(payment.from_date);
-
-        // Check if payment falls within date range (range eligibility check)
-        if (paymentFromDate >= start && paymentFromDate <= end) {
+        // AMC period start, or invoice date when invoiced in a later FY
+        const placed = this.amcRowDate(payment);
+        if (placed && placed.date >= start && placed.date <= end && !isInactiveOn(since, placed.date)) {
           const revenue = payment.amc_rate_amount || 0;
           amcTotal += revenue;
 
@@ -909,7 +950,7 @@ export class RevenueCalculatorService {
             productName: 'AMC',
             amount: revenue,
             status: payment.status || 'unknown',
-            date: payment.from_date,
+            date: placed.date,
           });
         }
       }
@@ -931,49 +972,79 @@ export class RevenueCalculatorService {
   // ==================== CLIENT HEALTH & RETENTION DASHBOARD METHODS ====================
 
   /**
-   * Get Client Health Metrics
+   * Who counts as an active client in a financial year: the single definition
+   * behind the Client Health card and its drill-down table.
+   *  - Clients are the non-deleted clients that are not parent companies.
+   *  - Active = an order payment term invoiced in the FY, or a non-proforma AMC
+   *    payment placed in the FY (to_be_created rows count: the AMC is running).
+   *  - Rows dated on or after the order's / client's inactive date do not count.
+   * activeIds only holds ids of the listed clients, so Active can never exceed
+   * Total. listedIds is the set of those listed client ids (the card's overdue
+   * counts use it too). The AMCs and client Inactive Dates are returned for the
+   * card's other metrics so they are loaded once.
    */
-  async getClientHealthMetrics(fiscalYear: number): Promise<IClientHealthMetrics> {
+  async getClientActivity(fiscalYear: number): Promise<{
+    clients: any[];
+    activeIds: Set<string>;
+    listedIds: Set<string>;
+    amcs: any[];
+    clientInactiveDates: Map<string, Date>;
+  }> {
     const { start, end } = this.getFiscalYearRange(fiscalYear);
 
-    // Get all non-deleted clients
     const allClients = await this.clientModel.find({ deleted: { $ne: true } }).lean();
-    const totalClients = allClients.length;
+    const clients = allClients.filter((c: any) => c.is_parent_company !== true);
+    const clientInactiveDates = clientInactiveDatesOf(allClients);
 
-    // Get clients with activity in current FY (orders or AMC payments)
     const ordersInFY = await this.orderModel
       .find({
         'payment_terms.invoice_date': { $gte: start.toISOString(), $lte: end.toISOString() },
         deleted: { $ne: true },
       })
       .lean();
-
-    const clientIdsWithOrders = new Set(ordersInFY.map((o) => o.client_id?.toString()));
-
-    // Get AMC payments in FY
     const amcs = await (this.amcModel as any).findWithDeleted()
       .populate({ path: 'order_id', model: 'Order' })
       .lean();
-    const clientIdsWithAMCPayments = new Set<string>();
 
-    for (const amc of amcs) {
-      const order = amc.order_id as any;
-      // Skip AMCs linked to inactive orders
-      if (order?.status === 'inactive') continue;
+    const active = new Set<string>();
 
-      const allPayments = amc.payments || [];
-      for (const payment of allPayments) {
-        if (payment.status === 'proforma') continue;
-        const paymentDate = new Date(payment.from_date);
-        if (paymentDate >= start && paymentDate <= end) {
-          clientIdsWithAMCPayments.add(amc.client_id?.toString());
-        }
-      }
+    for (const order of ordersInFY) {
+      const clientId = order.client_id?.toString();
+      if (!clientId) continue;
+      const since = inactiveSince(order, clientInactiveDates.get(clientId));
+      const invoicedInFY = (order.payment_terms || []).some((term: any) => {
+        const invoiceDate = toValidDate(term.invoice_date);
+        return !!invoiceDate && invoiceDate >= start && invoiceDate <= end && !isInactiveOn(since, invoiceDate);
+      });
+      if (invoicedInFY) active.add(clientId);
     }
 
-    // Active clients have either orders or AMC payments in FY
-    const activeClientIds = new Set([...clientIdsWithOrders, ...clientIdsWithAMCPayments]);
-    const activeClients = activeClientIds.size;
+    for (const amc of amcs) {
+      const clientId = amc.client_id?.toString();
+      if (!clientId) continue;
+      const since = inactiveSince(amc.order_id, clientInactiveDates.get(clientId));
+      const paidInFY = (amc.payments || []).some((payment: any) => {
+        if (payment.status === 'proforma') return false;
+        const placed = this.amcRowDate(payment);
+        return !!placed && placed.date >= start && placed.date <= end && !isInactiveOn(since, placed.date);
+      });
+      if (paidInFY) active.add(clientId);
+    }
+
+    const listedIds = new Set(clients.map((c: any) => String(c._id)));
+    const activeIds = new Set([...active].filter((id) => listedIds.has(id)));
+    return { clients, activeIds, listedIds, amcs, clientInactiveDates };
+  }
+
+  /**
+   * Get Client Health Metrics
+   */
+  async getClientHealthMetrics(fiscalYear: number): Promise<IClientHealthMetrics> {
+    const { start, end } = this.getFiscalYearRange(fiscalYear);
+    const { clients, activeIds, listedIds, amcs, clientInactiveDates } = await this.getClientActivity(fiscalYear);
+
+    const totalClients = clients.length;
+    const activeClients = activeIds.size;
     const inactiveClients = totalClients - activeClients;
     const activePercentage = totalClients > 0 ? (activeClients / totalClients) * 100 : 0;
 
@@ -986,11 +1057,14 @@ export class RevenueCalculatorService {
 
     for (const order of allOrders) {
       const clientId = order.client_id?.toString();
-      if (!clientId) continue;
+      // Only listed clients (non-deleted, non-parent) count, like Total / Active
+      if (!clientId || !listedIds.has(clientId)) continue;
+      const since = inactiveSince(order, clientInactiveDates.get(clientId));
 
       for (const term of order.payment_terms || []) {
         if (term.status !== 'paid' && term.invoice_date) {
           const invoiceDate = new Date(term.invoice_date);
+          if (isInactiveOn(since, invoiceDate)) continue;
           const daysOverdue = Math.floor((now.getTime() - invoiceDate.getTime()) / (1000 * 60 * 60 * 24));
 
           if (daysOverdue > 90) {
@@ -1006,18 +1080,16 @@ export class RevenueCalculatorService {
 
     // AMC overdue payments
     for (const amc of amcs) {
-      const order = amc.order_id as any;
-      // Skip AMCs linked to inactive orders
-      if (order?.status === 'inactive') continue;
-
       const clientId = amc.client_id?.toString();
-      if (!clientId) continue;
+      if (!clientId || !listedIds.has(clientId)) continue;
+      const since = inactiveSince(amc.order_id, clientInactiveDates.get(clientId));
 
       const allPayments = amc.payments || [];
       for (const payment of allPayments) {
         if (payment.status === 'proforma') continue;
         if (payment.status !== 'paid' && payment.invoice_date) {
           const invoiceDate = new Date(payment.invoice_date);
+          if (isInactiveOn(since, invoiceDate)) continue;
           const daysOverdue = Math.floor((now.getTime() - invoiceDate.getTime()) / (1000 * 60 * 60 * 24));
 
           if (daysOverdue > 90) {
@@ -1037,9 +1109,7 @@ export class RevenueCalculatorService {
     let renewedAMCs = 0;
 
     for (const amc of amcs) {
-      const order = amc.order_id as any;
-      // Skip AMCs linked to inactive orders
-      if (order?.status === 'inactive') continue;
+      const since = inactiveSince(amc.order_id, clientInactiveDates.get(amc.client_id?.toString()));
 
       const payments = amc.payments || [];
       if (payments.length <= 0) continue;
@@ -1049,6 +1119,7 @@ export class RevenueCalculatorService {
       for (let i = 0; i < allPayments.length; i++) {
         const payment = allPayments[i];
         if (payment.status === 'proforma') continue;
+        if (isInactiveOn(since, payment.from_date)) continue;
         const paymentEndDate = new Date(payment.to_date);
 
         // If this payment period ended within the FY
@@ -1160,6 +1231,7 @@ export class RevenueCalculatorService {
     }
 
     // AMC revenue
+    const clientInactiveDates = clientInactiveDatesOf(clients);
     const amcs = await (this.amcModel as any).findWithDeleted()
       .populate({ path: 'order_id', model: 'Order' })
       .lean();
@@ -1168,16 +1240,16 @@ export class RevenueCalculatorService {
       if (!clientId) continue;
 
       const order = amc.order_id as any;
-      // Skip AMCs linked to inactive orders
-      if (order?.status === 'inactive') continue;
+      // Payments dated on or after the order's / client's inactive date do not count
+      const since = inactiveSince(order, clientInactiveDates.get(clientId));
 
       const allPayments = amc.payments || [];
       for (const payment of allPayments) {
         // Only include paid or invoice payments in revenue
         if (payment.status !== PAYMENT_STATUS_ENUM.PAID && payment.status !== PAYMENT_STATUS_ENUM.INVOICE) continue;
 
-        const paymentFromDate = new Date(payment.from_date);
-        if (paymentFromDate >= start && paymentFromDate <= end) {
+        const placed = this.amcRowDate(payment);
+        if (placed && placed.date >= start && placed.date <= end && !isInactiveOn(since, placed.date)) {
           const revenue = payment.amc_rate_amount || 0;
           const existing = currentFYRevenue.get(clientId) || { newSales: 0, amc: 0, orderCount: 0 };
           existing.amc += revenue;
@@ -1244,16 +1316,16 @@ export class RevenueCalculatorService {
       if (!clientId) continue;
 
       const order = amc.order_id as any;
-      // Skip AMCs linked to inactive orders
-      if (order?.status === 'inactive') continue;
+      // Payments dated on or after the order's / client's inactive date do not count
+      const since = inactiveSince(order, clientInactiveDates.get(clientId));
 
       const allPayments = amc.payments || [];
       for (const payment of allPayments) {
         // Only include paid or invoice payments in revenue
         if (payment.status !== PAYMENT_STATUS_ENUM.PAID && payment.status !== PAYMENT_STATUS_ENUM.INVOICE) continue;
 
-        const paymentFromDate = new Date(payment.from_date);
-        if (paymentFromDate >= prevStart && paymentFromDate <= prevEnd) {
+        const placed = this.amcRowDate(payment);
+        if (placed && placed.date >= prevStart && placed.date <= prevEnd && !isInactiveOn(since, placed.date)) {
           const revenue = payment.amc_rate_amount || 0;
           prevFYRevenue.set(clientId, (prevFYRevenue.get(clientId) || 0) + revenue);
         }
@@ -1463,6 +1535,7 @@ export class RevenueCalculatorService {
     }
 
     // AMC
+    const clientInactiveDates = clientInactiveDatesOf(clients);
     const amcs = await (this.amcModel as any).findWithDeleted()
       .populate({ path: 'order_id', model: 'Order' })
       .lean();
@@ -1471,16 +1544,16 @@ export class RevenueCalculatorService {
       if (!clientId) continue;
 
       const order = amc.order_id as any;
-      // Skip AMCs linked to inactive orders
-      if (order?.status === 'inactive') continue;
+      // Payments dated on or after the order's / client's inactive date do not count
+      const since = inactiveSince(order, clientInactiveDates.get(clientId));
 
       const allPayments = amc.payments || [];
       for (const payment of allPayments) {
         // Only include paid or invoice payments in revenue
         if (payment.status !== PAYMENT_STATUS_ENUM.PAID && payment.status !== PAYMENT_STATUS_ENUM.INVOICE) continue;
 
-        const paymentDate = new Date(payment.from_date);
-        if (paymentDate >= start && paymentDate <= end) {
+        const placed = this.amcRowDate(payment);
+        if (placed && placed.date >= start && placed.date <= end && !isInactiveOn(since, placed.date)) {
           const revenue = payment.amc_rate_amount || 0;
           clientRevenue.set(clientId, (clientRevenue.get(clientId) || 0) + revenue);
         }
@@ -1573,8 +1646,8 @@ export class RevenueCalculatorService {
    * Mirrors the rules used by calculateNewSalesRevenue + calculateAMCRevenue so the
    * grand totals on this sheet reconcile with the Revenue Dashboard KPIs:
    *   - New sales: skip proforma; accept payment_terms with status 'paid' or 'invoice'.
-   *   - AMC: skip proforma; payments are eligible when payment.from_date falls inside
-   *     the FY range.
+   *   - AMC: skip proforma; payments are eligible when amcRowDate (payment.from_date,
+   *     or invoice_date when invoiced in a later FY) falls inside the FY range.
    * Only clients with non-zero revenue in the selected FY are returned.
    */
   async getClientWiseRevenueBreakdown(
@@ -1647,6 +1720,7 @@ export class RevenueCalculatorService {
     }
 
     if (includeAMC) {
+      const clientInactiveDates = clientInactiveDatesOf(clients);
       const amcs = await (this.amcModel as any)
         .findWithDeleted()
         .populate({ path: 'order_id', model: 'Order' })
@@ -1657,14 +1731,15 @@ export class RevenueCalculatorService {
         if (!clientId) continue;
 
         const order = amc.order_id as any;
-        // Skip AMCs linked to inactive orders
-        if (order?.status === 'inactive') continue;
+        // Payments dated on or after the order's / client's inactive date do not count
+        const since = inactiveSince(order, clientInactiveDates.get(clientId));
 
         for (const payment of amc.payments || []) {
           // Only include paid or invoice payments in revenue
           if (payment.status !== PAYMENT_STATUS_ENUM.PAID && payment.status !== PAYMENT_STATUS_ENUM.INVOICE) continue;
-          const paymentFromDate = new Date(payment.from_date);
-          if (paymentFromDate < start || paymentFromDate > end) continue;
+          const placed = this.amcRowDate(payment);
+          if (!placed || placed.date < start || placed.date > end) continue;
+          if (isInactiveOn(since, placed.date)) continue;
 
           const revenue = payment.amc_rate_amount || 0;
           const existing = perClient.get(clientId) || { newSales: 0, amc: 0 };

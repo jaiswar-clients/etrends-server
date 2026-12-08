@@ -6,10 +6,15 @@ import { Product } from '@/db/schema/product.schema';
 import { LoggerService } from '@/common/logger/services/logger.service';
 import { Client, ClientDocument } from '@/db/schema/client.schema';
 
-import { ORDER_STATUS_ENUM } from '@/common/types/enums/order.enum';
+import {
+  inactiveSince,
+  isInactiveOn,
+  refKey,
+} from '@/modules/order/utils/inactive-rule';
 import {
   AMC,
   AMCDocument,
+  IAMCPayment,
   PAYMENT_STATUS_ENUM,
 } from '@/db/schema/amc/amc.schema';
 
@@ -302,13 +307,57 @@ export class ReminderService {
     }
   }
 
-  private async fetchPendingAMCs() {
-    return this.amcModel
+  private async fetchPendingAMCs(): Promise<AMCDocument[]> {
+    const amcs = await this.amcModel
       .find({ 'payments.status': PAYMENT_STATUS_ENUM.TO_BE_CREATED })
       .populate([
         { path: 'client_id', model: Client.name },
         { path: 'products', model: Product.name },
-      ]);
+      ])
+      .lean();
+
+    // An AMC whose pending payments are all dated after its inactive date has nothing to remind
+    return (
+      await this.withoutInactivePayments(amcs as unknown as AMCDocument[])
+    ).filter((amc) =>
+      amc.payments.some(
+        (payment) => payment.status === PAYMENT_STATUS_ENUM.TO_BE_CREATED,
+      ),
+    );
+  }
+
+  /**
+   * Inactive date rule (client rule 2026-12-08): no reminder for an AMC payment
+   * dated on or after the date its order or its client went inactive. Reminders
+   * count a payment from its from_date, so that is the date the rule is applied
+   * to. Returns the AMCs with those payments removed. The client is the
+   * populated client_id; the order is read here (status, status_logs,
+   * cancelled_at) because order_id stays an id for the links and reminder ids.
+   */
+  private async withoutInactivePayments<
+    T extends { order_id: unknown; client_id: unknown; payments: IAMCPayment[] },
+  >(amcs: T[]): Promise<T[]> {
+    if (!amcs.length) return amcs;
+    const orderIds = [...new Set(amcs.map((amc) => refKey(amc.order_id)))];
+    const orders = await this.orderModel
+      .find({ _id: { $in: orderIds } })
+      .select('status status_logs cancelled_at')
+      .lean();
+    const orderById = new Map(orders.map((order) => [refKey(order._id), order]));
+
+    return amcs.map((amc) => {
+      const since = inactiveSince(
+        orderById.get(refKey(amc.order_id)),
+        (amc.client_id as any)?.inactive_date,
+      );
+      if (!since) return amc;
+      return {
+        ...amc,
+        payments: amc.payments.filter(
+          (payment) => !isInactiveOn(since, payment.from_date),
+        ),
+      };
+    });
   }
 
   private async shouldSkipReminder(reminderId: string) {
@@ -387,7 +436,7 @@ export class ReminderService {
       );
 
       // Find AMCs with payments due next month
-      const amcs = await this.amcModel
+      const dueAMCs = await this.amcModel
         .find({
           $and: [
             {
@@ -412,6 +461,9 @@ export class ReminderService {
           { path: 'products', model: Product.name },
         ])
         .lean();
+
+      // Payments dated after the order's or client's inactive date are not reminded
+      const amcs = await this.withoutInactivePayments(dueAMCs);
 
       for (let amc of amcs) {
         const amcDetail = await this.getUpcomingAMCDetails(
@@ -521,7 +573,7 @@ export class ReminderService {
                 (1000 * 60 * 60 * 24),
             ),
             link: `${this.configService.get('CLIENT_URL')}/amc/${amc.order_id}`,
-            updateLink: `${this.configService.get('APP_URL')}/amc/${amc.order_id}/update-payment/${payment._id}`,
+            updateLink: `${this.configService.get('CLIENT_URL')}/amc/${amc.order_id}`,
           };
         });
       })
@@ -532,19 +584,27 @@ export class ReminderService {
   async checkAgreementExpiryAndSendReminder() {
     // This function will send reminder separately for each client for each order
     try {
-      const orders = await this.orderModel
-        .find({ status: ORDER_STATUS_ENUM.ACTIVE })
-        .populate([
-          {
-            path: 'client_id',
-            model: Client.name,
-          },
-          {
-            path: 'products',
-            model: Product.name,
-            select: 'name short_name',
-          },
-        ]);
+      const allOrders = await this.orderModel.find({}).populate([
+        {
+          path: 'client_id',
+          model: Client.name,
+        },
+        {
+          path: 'products',
+          model: Product.name,
+          select: 'name short_name',
+        },
+      ]);
+
+      // No reminders for orders or clients that are inactive as of today
+      const now = new Date();
+      const orders = allOrders.filter(
+        (order) =>
+          !isInactiveOn(
+            inactiveSince(order, (order.client_id as any)?.inactive_date),
+            now,
+          ),
+      );
 
       this.loggerService.log(
         JSON.stringify({

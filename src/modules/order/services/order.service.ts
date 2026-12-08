@@ -55,6 +55,24 @@ import {
 } from '@/db/schema/reminders/reminder.schema';
 import { isSameDay } from 'date-fns';
 import * as ExcelJS from 'exceljs';
+import { toAmcStartDate } from '../utils/amc-start-date';
+import {
+  inactiveSince,
+  isInactiveOn,
+  loadClientInactiveDates,
+  orderActiveBeforeFilter,
+  refKey,
+} from '../utils/inactive-rule';
+import { withFileKeys } from '@/utils/file-key';
+
+/** AMC payment fields that hold an uploaded file. */
+const AMC_PAYMENT_FILE_FIELDS = ['invoice_document', 'purchase_order_document'];
+/** File fields on licences / customizations / additional services (saved as bare keys). */
+const ITEM_FILE_FIELDS = ['purchase_order_document', 'invoice_document'];
+const ADDITIONAL_SERVICE_FILE_FIELDS = [
+  ...ITEM_FILE_FIELDS,
+  'service_document',
+];
 
 // Define filter options structure
 interface OrderFilterOptions {
@@ -410,6 +428,7 @@ export class OrderService {
         purchase_date: new Date(body.purchased_date),
         pending_balance: body.base_cost,
         total_paid: 0,
+        amc_start_date: toAmcStartDate(body.amc_start_date) ?? undefined,
       };
 
       this.loggerService.log(
@@ -446,9 +465,7 @@ export class OrderService {
         amount: amcAmount,
         products: products,
         amc_percentage: amcPercentage,
-        start_date: body.amc_start_date
-          ? new Date(body.amc_start_date)
-          : undefined,
+        start_date: toAmcStartDate(body.amc_start_date) ?? undefined,
         payments: [],
       });
 
@@ -539,6 +556,13 @@ export class OrderService {
       const orderPayload = {
         ...body,
       };
+
+      // A placeholder (1970 / invalid) AMC start date means "not entered"
+      if ('amc_start_date' in orderPayload) {
+        orderPayload.amc_start_date = toAmcStartDate(
+          orderPayload.amc_start_date,
+        );
+      }
 
       if (orderPayload.payment_terms.length) {
         orderPayload.payment_terms.map((term) => {
@@ -651,9 +675,7 @@ export class OrderService {
 
         let payments = amc?.payments || [];
 
-        const newStartDateCandidate = body?.amc_start_date
-          ? new Date(body.amc_start_date)
-          : null;
+        const newStartDateCandidate = toAmcStartDate(body?.amc_start_date);
 
         const hasStartDateChanged =
           !!newStartDateCandidate &&
@@ -743,9 +765,7 @@ export class OrderService {
           amount: amcAmount,
           products: products,
           amc_percentage: amcPercentage,
-          start_date: body.amc_start_date
-            ? new Date(body.amc_start_date)
-            : amc?.start_date,
+          start_date: newStartDateCandidate ?? amc?.start_date,
           payments,
           amc_start_logs: amcStartLogs,
         });
@@ -960,7 +980,8 @@ export class OrderService {
   }
 
   // License section
-  async addLicense(orderId: string, body: CreateLicenseDto) {
+  async addLicense(orderId: string, rawBody: CreateLicenseDto) {
+    const body = withFileKeys(rawBody, ITEM_FILE_FIELDS);
     try {
       this.loggerService.log(
         JSON.stringify({
@@ -1062,8 +1083,9 @@ export class OrderService {
   // Additional Service
   async addAdditionalService(
     orderId: string,
-    body: CreateAdditionalServiceDto,
+    rawBody: CreateAdditionalServiceDto,
   ) {
+    const body = withFileKeys(rawBody, ADDITIONAL_SERVICE_FILE_FIELDS);
     try {
       this.loggerService.log(
         JSON.stringify({
@@ -1134,7 +1156,8 @@ export class OrderService {
   }
 
   // Customization
-  async addCustomization(orderId: string, body: CreateCustomizationDto) {
+  async addCustomization(orderId: string, rawBody: CreateCustomizationDto) {
+    const body = withFileKeys(rawBody, ITEM_FILE_FIELDS);
     try {
       this.loggerService.log(
         JSON.stringify({
@@ -1540,30 +1563,11 @@ export class OrderService {
       }
 
       if (typeValues.includes('amc')) {
-        const subItemDateQuery = this.buildDateRangeQuery(
-          parsedStartDate,
-          parsedEndDate,
-        );
-        if (Object.keys(subItemDateQuery).length > 0) {
-          const amcs = await this.amcModel
-            .find({
-              $or: [
-                { start_date: subItemDateQuery },
-                {
-                  'payments.from_date': {
-                    $lte: subItemDateQuery.$lte ?? new Date('2099-12-31'),
-                  },
-                  'payments.to_date': {
-                    $gte: subItemDateQuery.$gte ?? new Date('1970-01-01'),
-                  },
-                },
-              ],
-            })
-            .select('order_id')
-            .lean<{ order_id: Types.ObjectId }[]>();
-          amcOrderIds = [...new Set(amcs.map((a) => String(a.order_id)))]
-            .filter((id) => Types.ObjectId.isValid(id))
-            .map((id) => new Types.ObjectId(id));
+        if (parsedStartDate || parsedEndDate) {
+          amcOrderIds = await this.getOrderIdsByAmcPeriodRange(
+            parsedStartDate,
+            parsedEndDate,
+          );
         }
       }
 
@@ -1648,38 +1652,39 @@ export class OrderService {
         }
       }
     } else if (parsedStartDate || parsedEndDate) {
-      // No types filter: include orders whose main purchase OR any sub-item
-      // (customization/license/additional service) falls in the FY.
-      const orderDateQuery: any = {};
-      if (parsedStartDate && parsedEndDate) {
-        orderDateQuery.$gte = parsedStartDate;
-        orderDateQuery.$lte = parsedEndDate;
-      } else if (parsedStartDate) {
-        orderDateQuery.$gte = parsedStartDate;
-      } else if (parsedEndDate) {
-        orderDateQuery.$lte = parsedEndDate;
-      }
+      // No types filter: an order is in the range when its purchase, a sub-item
+      // (customization / license / additional service), a payment term invoice
+      // or an AMC payment period falls in it. (An old client with only AMC
+      // renewals or invoices in the FY must still show.)
+      const orderDateQuery = this.buildDateRangeQuery(
+        parsedStartDate,
+        parsedEndDate,
+      );
 
-      const [ordersInRange, subItemOrderIds] = await Promise.all([
-        this.orderModel.collection
-          .find({ purchased_date: orderDateQuery })
-          .project({ _id: 1 })
-          .toArray(),
-        this.getOrderIdsBySubItemDateRange(parsedStartDate, parsedEndDate),
-      ]);
+      const [ordersInRange, subItemOrderIds, termOrderIds, amcOrderIds] =
+        await Promise.all([
+          this.orderModel.collection
+            .find({ purchased_date: orderDateQuery })
+            .project({ _id: 1 })
+            .toArray(),
+          this.getOrderIdsBySubItemDateRange(parsedStartDate, parsedEndDate),
+          this.getOrderIdsByPaymentTermDateRange(
+            parsedStartDate,
+            parsedEndDate,
+          ),
+          this.getOrderIdsByAmcPeriodRange(parsedStartDate, parsedEndDate),
+        ]);
 
       const matchingOrderIdStrings = new Set<string>(
         ordersInRange.map((o) => o._id.toString()),
       );
-      subItemOrderIds.customizationOrderIds.forEach((id) =>
-        matchingOrderIdStrings.add(id.toString()),
-      );
-      subItemOrderIds.licenseOrderIds.forEach((id) =>
-        matchingOrderIdStrings.add(id.toString()),
-      );
-      subItemOrderIds.additionalServiceOrderIds.forEach((id) =>
-        matchingOrderIdStrings.add(id.toString()),
-      );
+      [
+        ...subItemOrderIds.customizationOrderIds,
+        ...subItemOrderIds.licenseOrderIds,
+        ...subItemOrderIds.additionalServiceOrderIds,
+        ...termOrderIds,
+        ...amcOrderIds,
+      ].forEach((id) => matchingOrderIdStrings.add(id.toString()));
 
       if (matchingOrderIdStrings.size === 0) {
         filterQuery._id = { $in: [] };
@@ -1704,12 +1709,18 @@ export class OrderService {
       }
     }
 
-    // 7. Filter by includeCancelled
-    if (!filters.includeCancelled) {
+    // 7. Orders and clients that went inactive (or were cancelled) before the
+    // range starts have no data in it; ones inactive later still show for
+    // the earlier periods. All Years has no start, so nothing is hidden there.
+    // includeCancelled shows everything regardless.
+    if (!filters.includeCancelled && parsedStartDate) {
       filterQuery.$and = filterQuery.$and || [];
-      filterQuery.$and.push({
-        $or: [{ cancelled_at: { $exists: false } }, { cancelled_at: null }],
-      });
+      filterQuery.$and.push(orderActiveBeforeFilter(parsedStartDate));
+      const inactiveClientIds =
+        await this.getClientIdsInactiveBefore(parsedStartDate);
+      if (inactiveClientIds.length > 0) {
+        filterQuery.$and.push({ client_id: { $nin: inactiveClientIds } });
+      }
     }
 
     // 8. Filter by Payment Status
@@ -1870,6 +1881,71 @@ export class OrderService {
       licenseOrderIds: toObjectIds(licenses),
       additionalServiceOrderIds: toObjectIds(additionalServices),
     };
+  }
+
+  /** Orders with a payment term invoiced in the range. invoice_date is stored as an ISO string, so match the string bounds (and Dates, in case any row holds one). */
+  private async getOrderIdsByPaymentTermDateRange(
+    startDate?: Date,
+    endDate?: Date,
+  ): Promise<Types.ObjectId[]> {
+    if (!startDate && !endDate) return [];
+    const asString: any = {};
+    const asDate: any = {};
+    if (startDate) {
+      asString.$gte = startDate.toISOString();
+      asDate.$gte = startDate;
+    }
+    if (endDate) {
+      asString.$lte = endDate.toISOString();
+      asDate.$lte = endDate;
+    }
+    const orders = await this.orderModel.collection
+      .find({
+        $or: [
+          { payment_terms: { $elemMatch: { invoice_date: asString } } },
+          { payment_terms: { $elemMatch: { invoice_date: asDate } } },
+        ],
+      })
+      .project({ _id: 1 })
+      .toArray();
+    return orders.map((o) => o._id as Types.ObjectId);
+  }
+
+  /** Orders whose AMC has one payment period overlapping the range, or whose AMC start date is in it. */
+  private async getOrderIdsByAmcPeriodRange(
+    startDate?: Date,
+    endDate?: Date,
+  ): Promise<Types.ObjectId[]> {
+    const dateRange = this.buildDateRangeQuery(startDate, endDate);
+    if (Object.keys(dateRange).length === 0) return [];
+
+    const overlap: any = {};
+    if (endDate) overlap.from_date = { $lte: endDate };
+    if (startDate) overlap.to_date = { $gte: startDate };
+
+    const amcs = await this.amcModel
+      .find({
+        $or: [
+          { start_date: dateRange },
+          { payments: { $elemMatch: overlap } },
+        ],
+      })
+      .select('order_id')
+      .lean<{ order_id: Types.ObjectId }[]>();
+    return [...new Set(amcs.map((a) => String(a.order_id)))]
+      .filter((id) => Types.ObjectId.isValid(id))
+      .map((id) => new Types.ObjectId(id));
+  }
+
+  /** Clients whose Inactive Date is on or before "start" (both id forms: orders store client_id as a string). */
+  private async getClientIdsInactiveBefore(
+    start: Date,
+  ): Promise<Array<string | Types.ObjectId>> {
+    const clients = await this.clientModel
+      .find({ inactive_date: { $lte: start } })
+      .select('_id')
+      .lean<{ _id: Types.ObjectId }[]>();
+    return clients.flatMap((c) => [String(c._id), c._id]);
   }
 
   private toPlainSubItem(doc: any): any {
@@ -2357,7 +2433,7 @@ export class OrderService {
 
       amc.payments[paymentIndex] = {
         ...amc.payments[paymentIndex],
-        ...body,
+        ...withFileKeys(body, AMC_PAYMENT_FILE_FIELDS),
       };
 
       await amc.save();
@@ -2830,8 +2906,9 @@ export class OrderService {
 
   async updateAdditionalServiceById(
     id: string,
-    body: CreateAdditionalServiceDto,
+    rawBody: CreateAdditionalServiceDto,
   ) {
+    const body = withFileKeys(rawBody, ADDITIONAL_SERVICE_FILE_FIELDS);
     try {
       this.loggerService.log(
         JSON.stringify({
@@ -2899,7 +2976,8 @@ export class OrderService {
     }
   }
 
-  async updateCustomizationById(id: string, body: CreateCustomizationDto) {
+  async updateCustomizationById(id: string, rawBody: CreateCustomizationDto) {
+    const body = withFileKeys(rawBody, ITEM_FILE_FIELDS);
     try {
       this.loggerService.log(
         JSON.stringify({
@@ -2943,7 +3021,8 @@ export class OrderService {
     }
   }
 
-  async updateLicenseById(id: string, body: CreateLicenseDto) {
+  async updateLicenseById(id: string, rawBody: CreateLicenseDto) {
+    const body = withFileKeys(rawBody, ITEM_FILE_FIELDS);
     try {
       // Destructure all fields from DTO
       const {
@@ -3041,6 +3120,52 @@ export class OrderService {
     }
   }
 
+  /**
+   * AMC payments that still count: those dated (from_date) before the order's
+   * or the client's inactive date. Payments on or after it are hidden.
+   * Expects the AMC with order_id and client_id populated.
+   */
+  private amcPaymentsBeforeInactive(amc: any): any[] {
+    const payments: any[] = Array.isArray(amc?.payments) ? amc.payments : [];
+    const since = inactiveSince(amc?.order_id, amc?.client_id?.inactive_date);
+    return since
+      ? payments.filter((payment) => !isInactiveOn(since, payment.from_date))
+      : payments;
+  }
+
+  /**
+   * For one AMC: the requested payment statuses (AMC_FILTER values equal the
+   * payment statuses) it has inside the date range, with the summed amount of
+   * those payments. Only payments before the inactive date are considered.
+   */
+  private matchAmcPayments(
+    amc: any,
+    filters: AMC_FILTER[],
+    startDate: Date | null,
+    endDate: Date | null,
+  ): Map<AMC_FILTER, number> {
+    const counted = this.amcPaymentsBeforeInactive(amc);
+    const matches = new Map<AMC_FILTER, number>();
+    for (const filterType of filters) {
+      const inRange = counted.filter((payment) => {
+        if (payment.status !== filterType) return false;
+        if (!startDate && !endDate) return true;
+        const paymentDate = new Date(payment.from_date);
+        return (
+          (!startDate || paymentDate >= startDate) &&
+          (!endDate || paymentDate <= endDate)
+        );
+      });
+      if (inRange.length > 0) {
+        matches.set(
+          filterType,
+          inRange.reduce((sum, payment) => sum + (payment.amc_rate_amount || 0), 0),
+        );
+      }
+    }
+    return matches;
+  }
+
   async loadAllAMC(
     page: number,
     limit: number,
@@ -3061,22 +3186,21 @@ export class OrderService {
         }),
       );
 
-      // Fetch active orders first
-      const activeOrders = await this.orderModel
-        .find({ status: ORDER_STATUS_ENUM.ACTIVE })
-        .distinct('_id');
+      // Every existing order, inactive ones included: their payments dated
+      // before the inactive date still show (see inactive-rule.ts)
+      const orderIds = await this.orderModel.find({}).distinct('_id');
 
       this.loggerService.log(
         JSON.stringify({
-          message: 'loadAllAMC: Active orders found',
-          count: activeOrders.length,
+          message: 'loadAllAMC: Orders found',
+          count: orderIds.length,
         }),
       );
 
       // Build the query for AMC filtering
       const amcQuery: any = {
         payments: { $exists: true },
-        order_id: { $in: activeOrders },
+        order_id: { $in: orderIds },
       };
 
       // Add client_id filter if provided
@@ -3160,7 +3284,7 @@ export class OrderService {
       this.loggerService.log(
         JSON.stringify({
           message:
-            'loadAllAMC: Total AMCs fetched before filtering (only active orders)',
+            'loadAllAMC: Total AMCs fetched before filtering',
           count: allAmcs.length,
         }),
       );
@@ -3183,196 +3307,25 @@ export class OrderService {
       if (startDate) startDate.setHours(0, 0, 0, 0);
       if (endDate) endDate.setHours(23, 59, 59, 999);
 
-      // Create a map to track which AMCs match each filter type
+      // Which payment statuses each AMC has in the date range. Payments dated
+      // on or after the order's / client's inactive date are ignored.
       const matchingAmcIds = new Map<string, Set<AMC_FILTER>>();
-
-      // Process each AMC
-      for (const amc of allAmcs) {
-        // Skip AMCs with invalid payment data
-        if (!Array.isArray(amc.payments) || amc.payments.length === 0) {
-          continue;
-        }
-
-        const amcId = amc._id.toString();
-
-        // For each filter type, check if this AMC has matching payments
-        for (const filterType of filters) {
-          let matches = false;
-
-          switch (filterType) {
-            case AMC_FILTER.PAID:
-              // Check if ANY payment is PAID and matches date range
-              matches = amc.payments.some((payment) => {
-                const paymentDate = new Date(payment.from_date);
-                const dateInRange =
-                  (!startDate || paymentDate >= startDate) &&
-                  (!endDate || paymentDate <= endDate);
-
-                return (
-                  payment.status === PAYMENT_STATUS_ENUM.PAID &&
-                  ((!startDate && !endDate) || dateInRange)
-                );
-              });
-              break;
-
-            case AMC_FILTER.TO_BE_CREATED:
-              // Check if ANY payment is TO_BE_CREATED and matches date range
-              matches = amc.payments.some((payment) => {
-                const paymentDate = new Date(payment.from_date);
-                const dateInRange =
-                  (!startDate || paymentDate >= startDate) &&
-                  (!endDate || paymentDate <= endDate);
-
-                return (
-                  payment.status === PAYMENT_STATUS_ENUM.TO_BE_CREATED &&
-                  ((!startDate && !endDate) || dateInRange)
-                );
-              });
-              break;
-
-            case AMC_FILTER.PROFORMA:
-              // Check if ANY payment is PROFORMA and matches date range
-              matches = amc.payments.some((payment) => {
-                const paymentDate = new Date(payment.from_date);
-                const dateInRange =
-                  (!startDate || paymentDate >= startDate) &&
-                  (!endDate || paymentDate <= endDate);
-
-                return (
-                  payment.status === PAYMENT_STATUS_ENUM.PROFORMA &&
-                  ((!startDate && !endDate) || dateInRange)
-                );
-              });
-              break;
-
-            case AMC_FILTER.INVOICE:
-              // Check if ANY payment is INVOICE and matches date range
-              matches = amc.payments.some((payment) => {
-                const paymentDate = new Date(payment.from_date);
-                const dateInRange =
-                  (!startDate || paymentDate >= startDate) &&
-                  (!endDate || paymentDate <= endDate);
-
-                return (
-                  payment.status === PAYMENT_STATUS_ENUM.INVOICE &&
-                  ((!startDate && !endDate) || dateInRange)
-                );
-              });
-              break;
-          }
-
-          // If this AMC matches the current filter, add it to the tracking map
-          if (matches) {
-            if (!matchingAmcIds.has(amcId)) {
-              matchingAmcIds.set(amcId, new Set<AMC_FILTER>());
-            }
-            matchingAmcIds.get(amcId).add(filterType);
-          }
-        }
-      }
-
-      // Log filter counts
       const filterCounts = {} as Record<string, number>;
-      const matchedAmcs = new Set<string>();
       const totalAmountByFilter = {} as Record<string, number>;
 
-      for (const [amcId, matchedFilters] of matchingAmcIds.entries()) {
-        matchedAmcs.add(amcId);
-        // Find the corresponding AMC object
-        const amc = allAmcs.find((a) => a._id.toString() === amcId);
-        if (!amc) continue;
+      for (const amc of allAmcs) {
+        const matches = this.matchAmcPayments(amc, filters, startDate, endDate);
+        if (matches.size === 0) continue;
 
-        for (const filter of matchedFilters) {
-          // Update filter counts
-          filterCounts[filter] = (filterCounts[filter] || 0) + 1;
-
-          // Calculate total amount for this filter type
-          // For each filter, we only consider payments that match the filter type
-          let amcAmount = 0;
-
-          switch (filter) {
-            case AMC_FILTER.PAID:
-              // Sum up amounts of PAID payments within date range
-              amcAmount = amc.payments
-                .filter((payment) => {
-                  const paymentDate = new Date(payment.from_date);
-                  const dateInRange =
-                    (!startDate || paymentDate >= startDate) &&
-                    (!endDate || paymentDate <= endDate);
-                  return (
-                    payment.status === PAYMENT_STATUS_ENUM.PAID &&
-                    ((!startDate && !endDate) || dateInRange)
-                  );
-                })
-                .reduce(
-                  (sum, payment) => sum + (payment.amc_rate_amount || 0),
-                  0,
-                );
-              break;
-
-            case AMC_FILTER.TO_BE_CREATED:
-              // Sum up amounts of TO_BE_CREATED payments within date range
-              amcAmount = amc.payments
-                .filter((payment) => {
-                  const paymentDate = new Date(payment.from_date);
-                  const dateInRange =
-                    (!startDate || paymentDate >= startDate) &&
-                    (!endDate || paymentDate <= endDate);
-                  return (
-                    payment.status === PAYMENT_STATUS_ENUM.TO_BE_CREATED &&
-                    ((!startDate && !endDate) || dateInRange)
-                  );
-                })
-                .reduce(
-                  (sum, payment) => sum + (payment.amc_rate_amount || 0),
-                  0,
-                );
-              break;
-
-            case AMC_FILTER.PROFORMA:
-              // Sum up amounts of PROFORMA payments within date range
-              amcAmount = amc.payments
-                .filter((payment) => {
-                  const paymentDate = new Date(payment.from_date);
-                  const dateInRange =
-                    (!startDate || paymentDate >= startDate) &&
-                    (!endDate || paymentDate <= endDate);
-                  return (
-                    payment.status === PAYMENT_STATUS_ENUM.PROFORMA &&
-                    ((!startDate && !endDate) || dateInRange)
-                  );
-                })
-                .reduce(
-                  (sum, payment) => sum + (payment.amc_rate_amount || 0),
-                  0,
-                );
-              break;
-
-            case AMC_FILTER.INVOICE:
-              // Sum up amounts of INVOICE payments within date range
-              amcAmount = amc.payments
-                .filter((payment) => {
-                  const paymentDate = new Date(payment.from_date);
-                  const dateInRange =
-                    (!startDate || paymentDate >= startDate) &&
-                    (!endDate || paymentDate <= endDate);
-                  return (
-                    payment.status === PAYMENT_STATUS_ENUM.INVOICE &&
-                    ((!startDate && !endDate) || dateInRange)
-                  );
-                })
-                .reduce(
-                  (sum, payment) => sum + (payment.amc_rate_amount || 0),
-                  0,
-                );
-              break;
-          }
-
-          // Add to total for this filter type
-          totalAmountByFilter[filter] =
-            (totalAmountByFilter[filter] || 0) + amcAmount;
+        matchingAmcIds.set(amc._id.toString(), new Set(matches.keys()));
+        for (const [filterType, amount] of matches) {
+          filterCounts[filterType] = (filterCounts[filterType] || 0) + 1;
+          totalAmountByFilter[filterType] =
+            (totalAmountByFilter[filterType] || 0) + amount;
         }
       }
+
+      const matchedAmcs = new Set<string>(matchingAmcIds.keys());
 
       // Calculate overall total amount across all filters
       const totalAmount = Object.values(totalAmountByFilter).reduce(
@@ -3419,6 +3372,10 @@ export class OrderService {
       for (const amc of paginatedAmcs) {
         try {
           const amcObj = amc.toObject();
+
+          // The same payments the totals above counted: none dated on or after
+          // the order's / client's inactive date (so last_payment is one too)
+          amcObj.payments = this.amcPaymentsBeforeInactive(amcObj);
 
           amcObj.payments.forEach((payment) => {
             if (payment.purchase_order_document) {
@@ -3922,6 +3879,13 @@ export class OrderService {
           data: { orderId, amcId: amc._id },
         }),
       );
+
+      if (!toAmcStartDate(order.amc_start_date)) {
+        throw new HttpException(
+          'Please add the AMC start date before adding payments',
+          HttpStatus.BAD_REQUEST,
+        );
+      }
 
       // Get years for comparison
       const currentYear = new Date().getFullYear();
@@ -4561,7 +4525,7 @@ export class OrderService {
       );
       throw new HttpException(
         error.message || 'Server error',
-        HttpStatus.INTERNAL_SERVER_ERROR,
+        error.status || HttpStatus.INTERNAL_SERVER_ERROR,
       );
     }
   }
@@ -4594,7 +4558,9 @@ export class OrderService {
         }),
       );
 
-      amc.payments = payments;
+      amc.payments = payments.map((payment) =>
+        withFileKeys(payment, AMC_PAYMENT_FILE_FIELDS),
+      );
       await amc.save();
 
       this.loggerService.log(
@@ -5205,13 +5171,11 @@ export class OrderService {
       });
 
       // Build the query for AMC filtering - similar to loadAllAMC
-      const activeOrders = await this.orderModel
-        .find({ status: ORDER_STATUS_ENUM.ACTIVE })
-        .distinct('_id');
+      const orderIds = await this.orderModel.find({}).distinct('_id');
 
       const amcQuery: any = {
         payments: { $exists: true },
-        order_id: { $in: activeOrders },
+        order_id: { $in: orderIds },
       };
 
       // Add client_id filter if provided
@@ -5275,12 +5239,13 @@ export class OrderService {
           {
             path: 'client_id',
             model: Client.name,
-            select: 'name',
+            select: 'name inactive_date',
           },
           {
             path: 'order_id',
             model: Order.name,
-            select: 'purchase_date amc_start_date',
+            select:
+              'purchased_date amc_start_date status status_logs cancelled_at',
           },
           {
             path: 'products',
@@ -5314,115 +5279,14 @@ export class OrderService {
       const matchingAmcIds = new Map<string, Set<AMC_FILTER>>();
       const totalAmountByFilter = {} as Record<string, number>;
 
-      // Process each AMC
       for (const amc of allAmcs) {
-        if (!Array.isArray(amc.payments) || amc.payments.length === 0) {
-          continue;
-        }
+        const matches = this.matchAmcPayments(amc, filters, startDate, endDate);
+        if (matches.size === 0) continue;
 
-        const amcId = amc._id.toString();
-
-        // Check this AMC against each filter type
-        for (const filterType of filters) {
-          let matches = false;
-          let amcAmount = 0;
-
-          switch (filterType) {
-            case AMC_FILTER.PAID:
-              // Check for PAID payments within date range
-              const paidPayments = amc.payments.filter((payment) => {
-                const paymentDate = new Date(payment.from_date);
-                const dateInRange =
-                  (!startDate || paymentDate >= startDate) &&
-                  (!endDate || paymentDate <= endDate);
-
-                return (
-                  payment.status === PAYMENT_STATUS_ENUM.PAID &&
-                  ((!startDate && !endDate) || dateInRange)
-                );
-              });
-
-              matches = paidPayments.length > 0;
-              amcAmount = paidPayments.reduce(
-                (sum, payment) => sum + (payment.amc_rate_amount || 0),
-                0,
-              );
-              break;
-
-            case AMC_FILTER.TO_BE_CREATED:
-              // Check for TO_BE_CREATED payments within date range
-              const pendingPayments = amc.payments.filter((payment) => {
-                const paymentDate = new Date(payment.from_date);
-                const dateInRange =
-                  (!startDate || paymentDate >= startDate) &&
-                  (!endDate || paymentDate <= endDate);
-
-                return (
-                  payment.status === PAYMENT_STATUS_ENUM.TO_BE_CREATED &&
-                  ((!startDate && !endDate) || dateInRange)
-                );
-              });
-
-              matches = pendingPayments.length > 0;
-              amcAmount = pendingPayments.reduce(
-                (sum, payment) => sum + (payment.amc_rate_amount || 0),
-                0,
-              );
-              break;
-
-            case AMC_FILTER.PROFORMA:
-              // Check for PROFORMA payments within date range
-              const proformaPayments = amc.payments.filter((payment) => {
-                const paymentDate = new Date(payment.from_date);
-                const dateInRange =
-                  (!startDate || paymentDate >= startDate) &&
-                  (!endDate || paymentDate <= endDate);
-
-                return (
-                  payment.status === PAYMENT_STATUS_ENUM.PROFORMA &&
-                  ((!startDate && !endDate) || dateInRange)
-                );
-              });
-
-              matches = proformaPayments.length > 0;
-              amcAmount = proformaPayments.reduce(
-                (sum, payment) => sum + (payment.amc_rate_amount || 0),
-                0,
-              );
-              break;
-
-            case AMC_FILTER.INVOICE:
-              // Check for INVOICE payments within date range
-              const invoicePayments = amc.payments.filter((payment) => {
-                const paymentDate = new Date(payment.from_date);
-                const dateInRange =
-                  (!startDate || paymentDate >= startDate) &&
-                  (!endDate || paymentDate <= endDate);
-
-                return (
-                  payment.status === PAYMENT_STATUS_ENUM.INVOICE &&
-                  ((!startDate && !endDate) || dateInRange)
-                );
-              });
-
-              matches = invoicePayments.length > 0;
-              amcAmount = invoicePayments.reduce(
-                (sum, payment) => sum + (payment.amc_rate_amount || 0),
-                0,
-              );
-              break;
-          }
-
-          if (matches) {
-            if (!matchingAmcIds.has(amcId)) {
-              matchingAmcIds.set(amcId, new Set<AMC_FILTER>());
-            }
-            matchingAmcIds.get(amcId).add(filterType);
-
-            // Add to total for this filter type
-            totalAmountByFilter[filterType] =
-              (totalAmountByFilter[filterType] || 0) + amcAmount;
-          }
+        matchingAmcIds.set(amc._id.toString(), new Set(matches.keys()));
+        for (const [filterType, amount] of matches) {
+          totalAmountByFilter[filterType] =
+            (totalAmountByFilter[filterType] || 0) + amount;
         }
       }
 
@@ -5583,11 +5447,11 @@ export class OrderService {
           (amc.products as any[])
             ?.map((p) => p.short_name || p.name)
             .join(', ') || 'Unknown Product';
-        const purchaseDate = (amc.order_id as any)?.purchase_date;
+        const purchaseDate = (amc.order_id as any)?.purchased_date;
         const amcStartDateValue = (amc.order_id as any)?.amc_start_date;
 
-        // Iterate through each payment of this AMC
-        for (const payment of amc.payments) {
+        // Iterate through each payment of this AMC dated before its inactive date
+        for (const payment of this.amcPaymentsBeforeInactive(amc)) {
           const paymentFromDate = new Date(payment.from_date);
           let paymentMatchedAnyOfTheUserFilters = false;
           const specificFiltersThisPaymentMatched = [];
@@ -5817,7 +5681,16 @@ export class OrderService {
     }
   }
 
-  async createAmcPaymentsTillYear(amcId: string, tillYear: number) {
+  /**
+   * @param options.createOpening when the AMC has no payments yet, create its
+   *   opening schedule first (single-AMC "Create Payments"). The bulk run leaves
+   *   AMCs without payments untouched.
+   */
+  async createAmcPaymentsTillYear(
+    amcId: string,
+    tillYear: number,
+    options: { createOpening?: boolean } = {},
+  ) {
     try {
       // Validate and convert tillYear
       const validTillYear =
@@ -5881,7 +5754,7 @@ export class OrderService {
       }
 
       const order = amc.order_id as any;
-      if (!order || !order.amc_start_date) {
+      if (!order || !toAmcStartDate(order.amc_start_date)) {
         this.loggerService.error(
           JSON.stringify({
             message:
@@ -5895,25 +5768,46 @@ export class OrderService {
         );
       }
 
-      // Skip if payments array is empty - need at least one payment to continue from
+      // First AMC (no payments yet): create the opening schedule from the AMC
+      // start date exactly as "Review and Add Payments" does, then extend it
+      // to tillYear below. Bulk runs skip such AMCs.
+      let openingPaymentsCreated = 0;
       if (!amc.payments || amc.payments.length === 0) {
+        if (!options.createOpening) {
+          this.loggerService.log(
+            JSON.stringify({
+              message:
+                'createAmcPaymentsTillYear: Skipping AMC with empty payments array',
+              data: { amcId },
+            }),
+          );
+          return {
+            amcId,
+            newPaymentsCreated: 0,
+            totalPayments: 0,
+            tillYear: validTillYear,
+            lastAmcPayment: null,
+            amcStartDate: order.amc_start_date,
+            message:
+              'No payments exist - cannot create future payments without base payment',
+          };
+        }
+        const openingPayments = await this.getAmcReviewByOrderId(
+          String(order._id),
+        );
+        await this.amcModel.findByIdAndUpdate(amc._id, {
+          payments: openingPayments,
+        });
+        amc.payments = openingPayments as any;
+        openingPaymentsCreated = openingPayments.length;
+
         this.loggerService.log(
           JSON.stringify({
             message:
-              'createAmcPaymentsTillYear: Skipping AMC with empty payments array',
-            data: { amcId },
+              'createAmcPaymentsTillYear: Created opening payments for AMC without payments',
+            data: { amcId, openingPaymentsCreated },
           }),
         );
-        return {
-          amcId,
-          newPaymentsCreated: 0,
-          totalPayments: 0,
-          tillYear: validTillYear,
-          lastAmcPayment: null,
-          amcStartDate: order.amc_start_date,
-          message:
-            'No payments exist - cannot create future payments without base payment',
-        };
       }
 
       // Get AMC frequency from client settings or default to yearly (12 months)
@@ -5955,13 +5849,14 @@ export class OrderService {
         );
         return {
           amcId,
-          newPaymentsCreated: 0,
+          newPaymentsCreated: openingPaymentsCreated,
           totalPayments: amc.payments.length,
           tillYear: validTillYear,
           lastAmcPayment: lastPayment,
           amcStartDate: order.amc_start_date,
-          message:
-            'No new payments needed - payments already exist till specified year',
+          message: openingPaymentsCreated
+            ? `Successfully created ${openingPaymentsCreated} new payment(s)`
+            : 'No new payments needed - payments already exist till specified year',
         };
       }
 
@@ -6090,16 +5985,17 @@ export class OrderService {
       // Get the updated AMC to return the latest payment
       const updatedAmc = await this.amcModel.findById(amcId);
 
+      const createdCount = openingPaymentsCreated + newPayments.length;
       return {
         amcId,
-        newPaymentsCreated: newPayments.length,
+        newPaymentsCreated: createdCount,
         totalPayments: currentPaymentsCount,
         tillYear: validTillYear,
         lastAmcPayment: updatedAmc.payments[updatedAmc.payments.length - 1],
         amcStartDate: order.amc_start_date,
         message:
-          newPayments.length > 0
-            ? `Successfully created ${newPayments.length} new payment(s)`
+          createdCount > 0
+            ? `Successfully created ${createdCount} new payment(s)`
             : 'No new payments needed - payments already exist till specified year',
       };
     } catch (error: any) {
@@ -6917,10 +6813,29 @@ export class OrderService {
         ? [...statusSet, 'pending']
         : [...statusSet];
 
-      // Get active order IDs (for filtering AMCs and checking order status)
-      const activeOrders = await this.orderModel
-        .find({ status: ORDER_STATUS_ENUM.ACTIVE })
-        .distinct('_id');
+      // Client filter. Order.client_id compiles to a Mixed path (no casting) and
+      // orders store it as a string, so match the id in both forms. AMC
+      // client_id is a real ObjectId path and casts either form.
+      let clientIdMatch: { $in: Array<string | Types.ObjectId> } | null = null;
+      if (filters.clientId) {
+        if (!Types.ObjectId.isValid(filters.clientId)) {
+          throw new HttpException('Invalid client id', HttpStatus.BAD_REQUEST);
+        }
+        clientIdMatch = {
+          $in: [filters.clientId, new Types.ObjectId(filters.clientId)],
+        };
+      }
+
+      // Client Inactive Dates, loaded once so they do not depend on what the
+      // order / AMC populate returns (client_id on orders is not a cast ref).
+      const clientInactiveDates = await loadClientInactiveDates(
+        this.clientModel,
+      );
+
+      // Ids of every existing order, inactive ones included; the AMC query is
+      // limited to these so AMCs of deleted orders stay out. Not narrowed by
+      // clientId on purpose: the AMC query matches client_id itself.
+      const orderIds = await this.orderModel.find({}).distinct('_id');
 
       // Helper to safely convert any date-like to ISO string
       const toISO = (val: any): string | null => {
@@ -6957,13 +6872,14 @@ export class OrderService {
         ? new Set(productObjectIds.map((id) => id.toString()))
         : null;
 
-      // Build base query for orders
-      const orderQuery: any = { status: ORDER_STATUS_ENUM.ACTIVE };
-      if (filters.clientId) {
-        orderQuery.client_id = new Types.ObjectId(filters.clientId);
+      // Build base query for orders. Inactive orders are included: their
+      // rows dated before the inactive date stay outstanding (inactive-rule.ts).
+      const orderQuery: any = {};
+      if (clientIdMatch) {
+        orderQuery.client_id = clientIdMatch;
       }
 
-      // Fetch active orders with populations
+      // Fetch orders with populations
       const orders = await this.orderModel
         .find(orderQuery)
         .sort({ createdAt: -1 })
@@ -6975,7 +6891,7 @@ export class OrderService {
 
       this.loggerService.log(
         JSON.stringify({
-          message: 'getPendingPayments: Active orders fetched',
+          message: 'getPendingPayments: Orders fetched',
           count: orders.length,
         }),
       );
@@ -6994,11 +6910,16 @@ export class OrderService {
           (p: any) => p._id?.toString(),
         ) || [];
         const orderId = order._id.toString();
+        const since = inactiveSince(
+          order,
+          clientInactiveDates.get(refKey(order.client_id)),
+        );
         orderClientMap.set(orderId, {
           clientName,
           clientId: client?._id?.toString(),
           productNames,
           productIds,
+          since,
         });
 
         if (
@@ -7023,6 +6944,7 @@ export class OrderService {
             (!parsedEndDate || rowDate <= parsedEndDate);
 
           if (!dateInRange) continue;
+          if (isInactiveOn(since, rowDate)) continue;
 
           allRows.push({
             _id: `new_order_${orderId}_${i}`,
@@ -7057,7 +6979,11 @@ export class OrderService {
         ],
       };
       const standalonePopulate = [
-        { path: 'order_id', select: 'client_id products status purchased_date' },
+        {
+          path: 'order_id',
+          select:
+            'client_id products status status_logs cancelled_at purchased_date',
+        },
         { path: 'product_id', select: 'short_name' },
       ];
       const [customizations, licenses] = await Promise.all([
@@ -7082,7 +7008,7 @@ export class OrderService {
 
       for (const { type, item, base, purchaseDate } of standaloneItems) {
         const order = item.order_id as any;
-        if (!order || order.status !== ORDER_STATUS_ENUM.ACTIVE) continue;
+        if (!order) continue;
 
         const orderId = order._id.toString();
         if (filters.clientId && order.client_id?.toString() !== filters.clientId)
@@ -7095,7 +7021,15 @@ export class OrderService {
         )
           continue;
 
+        // The order's client is read off the item's own order, so the date also
+        // applies when the order is not among the fetched ones.
         const existing = orderClientMap.get(orderId);
+        const since = existing
+          ? existing.since
+          : inactiveSince(
+              order,
+              clientInactiveDates.get(refKey(order.client_id)),
+            );
         const clientName = existing?.clientName || 'Unknown';
         const itemProductShortName = (item.product_id as any)?.short_name;
         const productNames = itemProductShortName
@@ -7119,6 +7053,7 @@ export class OrderService {
             (!parsedStartDate || rowDate >= parsedStartDate) &&
             (!parsedEndDate || rowDate <= parsedEndDate);
           if (!dateInRange) return;
+          if (isInactiveOn(since, rowDate)) return;
 
           allRows.push({
             _id: `${type}_${item._id}_${termIndex}`,
@@ -7143,17 +7078,20 @@ export class OrderService {
       // Process AMCs
       const amcQuery: any = {
         payments: { $exists: true, $not: { $size: 0 } },
-        order_id: { $in: activeOrders },
+        order_id: { $in: orderIds },
       };
-      if (filters.clientId) {
-        amcQuery.client_id = new Types.ObjectId(filters.clientId);
+      if (clientIdMatch) {
+        amcQuery.client_id = clientIdMatch;
       }
 
       const amcs = await this.amcModel
         .find(amcQuery)
         .populate([
           { path: 'client_id', select: 'name' },
-          { path: 'order_id', select: 'products' },
+          {
+            path: 'order_id',
+            select: 'products status status_logs cancelled_at',
+          },
           { path: 'products', select: 'short_name' },
         ])
         .lean();
@@ -7165,6 +7103,10 @@ export class OrderService {
         const clientName = client?.name || 'Unknown';
         const order = amc.order_id as any;
         const orderId = order?._id?.toString();
+        const since = inactiveSince(
+          order,
+          clientInactiveDates.get(refKey(amc.client_id)),
+        );
         const amcProducts = (amc.products as any[])?.map(
           (p: any) => p.short_name,
         ) || [];
@@ -7191,6 +7133,7 @@ export class OrderService {
             (!parsedStartDate || rowDate >= parsedStartDate) &&
             (!parsedEndDate || rowDate <= parsedEndDate);
           if (!dateInRange) continue;
+          if (isInactiveOn(since, rowDate)) continue;
 
           allRows.push({
             _id: `amc_${amc._id}_${i}`,

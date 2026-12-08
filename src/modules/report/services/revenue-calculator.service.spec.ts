@@ -302,6 +302,109 @@ describe('RevenueCalculatorService', () => {
     });
   });
 
+  describe('amcRowDate (AMC invoiced in a later FY counts in the invoice FY)', () => {
+    const pay = (from?: Date, invoice?: Date, status: string = PAYMENT_STATUS_ENUM.PAID) => ({
+      from_date: from,
+      invoice_date: invoice,
+      status,
+    });
+
+    it('moves an invoice / paid payment invoiced in a later FY to its invoice date', () => {
+      // AMC period Mar 2026 (FY25-26), invoiced Apr 2026 (FY26-27)
+      expect(service.amcRowDate(pay(new Date(2026, 2, 1), new Date(2026, 3, 7)))).toEqual({
+        date: new Date(2026, 3, 7),
+        basis: 'invoice',
+      });
+      expect(
+        service.amcRowDate(pay(new Date(2026, 2, 1), new Date(2026, 3, 7), PAYMENT_STATUS_ENUM.INVOICE))?.basis,
+      ).toBe('invoice');
+    });
+
+    it('keeps the AMC period start for same-FY, advance or missing invoices', () => {
+      const from = new Date(2025, 5, 1); // Jun 2025, FY25-26
+      // invoiced later in the same FY
+      expect(service.amcRowDate(pay(from, new Date(2026, 2, 31)))).toEqual({ date: from, basis: 'period' });
+      // invoiced in advance (FY25-26) for an FY26-27 period
+      expect(service.amcRowDate(pay(new Date(2026, 3, 1), new Date(2026, 2, 31)))).toEqual({
+        date: new Date(2026, 3, 1),
+        basis: 'period',
+      });
+      expect(service.amcRowDate(pay(from))).toEqual({ date: from, basis: 'period' });
+    });
+
+    it('never moves payments that are not revenue (proforma / to be created)', () => {
+      const from = new Date(2026, 2, 1);
+      for (const status of [PAYMENT_STATUS_ENUM.PROFORMA, PAYMENT_STATUS_ENUM.TO_BE_CREATED]) {
+        expect(service.amcRowDate(pay(from, new Date(2026, 3, 7), status))).toEqual({ date: from, basis: 'period' });
+      }
+    });
+
+    it('returns null without a from_date', () => {
+      expect(service.amcRowDate(pay(undefined, new Date(2026, 3, 7)))).toBeNull();
+    });
+  });
+
+  describe('AMC invoiced in a later FY', () => {
+    const lateAMCs = () => [
+      {
+        _id: new Types.ObjectId(),
+        client_id: new Types.ObjectId(),
+        order_id: { _id: new Types.ObjectId(), amc_start_date: new Date(2025, 2, 1), status: 'active' },
+        payments: [
+          // AMC Mar 2026 (FY25-26) invoiced Apr 2026 (FY26-27): FY26-27 revenue
+          {
+            from_date: new Date(2026, 2, 1),
+            invoice_date: new Date(2026, 3, 7),
+            amc_rate_amount: 334000,
+            status: PAYMENT_STATUS_ENUM.PAID,
+          },
+          // invoiced later in the same FY: stays on its period month
+          {
+            from_date: new Date(2025, 5, 1),
+            invoice_date: new Date(2025, 8, 1),
+            amc_rate_amount: 1000,
+            status: PAYMENT_STATUS_ENUM.INVOICE,
+          },
+        ],
+      },
+    ];
+    const mockAMCs = () =>
+      jest.spyOn(amcModel, 'findWithDeleted').mockReturnValue({
+        populate: jest.fn().mockReturnValue({ lean: jest.fn().mockResolvedValue(lateAMCs()) }),
+      } as any);
+
+    it('calculateAMCRevenue counts it in the invoice FY and month', async () => {
+      mockAMCs();
+      const fy25 = service.getFiscalYearRange(2025);
+      const fy26 = service.getFiscalYearRange(2026);
+      const r25 = await service.calculateAMCRevenue(fy25.start, fy25.end, 'monthly');
+      const r26 = await service.calculateAMCRevenue(fy26.start, fy26.end, 'monthly');
+      expect([...r25.entries()]).toEqual([['Jun FY25-26', 1000]]);
+      expect([...r26.entries()]).toEqual([['Apr FY26-27', 334000]]);
+    });
+
+    it('getExpectedVsCollected uses the same placement', async () => {
+      mockAMCs();
+      const r25 = await service.getExpectedVsCollected({ fiscalYear: 2025, filter: 'monthly', orderTypes: 'amc' } as any);
+      const r26 = await service.getExpectedVsCollected({ fiscalYear: 2026, filter: 'monthly', orderTypes: 'amc' } as any);
+      expect(r25.amc).toMatchObject({ expected: 1000, invoiced: 1000, collected: 0 });
+      expect(r26.amc).toMatchObject({ expected: 334000, invoiced: 334000, collected: 334000 });
+      expect(r26.amc.breakdown.map((b) => b.period)).toEqual(['Apr FY26-27']);
+    });
+
+    it('client-wise revenue counts it in the invoice FY', async () => {
+      mockAMCs();
+      const clientId = lateAMCs()[0].client_id;
+      jest.spyOn(clientModel, 'find').mockReturnValue({
+        lean: jest.fn().mockResolvedValue([{ _id: clientId, name: 'Late Co' }]),
+      } as any);
+      const fy25 = await service.getClientWiseRevenueBreakdown(2025, 'amc');
+      const fy26 = await service.getClientWiseRevenueBreakdown(2026, 'amc');
+      expect(fy25.totalAMC).toBe(1000);
+      expect(fy26.totalAMC).toBe(334000);
+    });
+  });
+
   describe('getRevenueDashboard', () => {
     it('should combine new sales and AMC with correct grouping', async () => {
       const mockOrders = [

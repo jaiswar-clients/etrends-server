@@ -22,6 +22,12 @@ import {
 } from '@/common/types/enums/order.enum';
 import { RevenueCalculatorService } from './revenue-calculator.service';
 import {
+  clientInactiveDatesOf,
+  inactiveSince,
+  isInactiveOn,
+  refKey,
+} from '@/modules/order/utils/inactive-rule';
+import {
   customizationBaseAmount,
   effectivePaymentTerms,
   licenseBaseAmount,
@@ -109,6 +115,7 @@ const BASIS_LABEL = {
   invoice: 'Invoice date',
   purchase: 'PO date (not invoiced)',
   amc: 'AMC period start',
+  amcInvoice: 'Invoice date (AMC invoiced in a later FY)',
 } as const;
 
 /** Subtotal order in Excel dumps. */
@@ -402,12 +409,13 @@ export class DashboardDrilldownService {
     const includeAMC = calc.shouldIncludeStream('amc', query.orderTypes);
 
     const [clients, products] = await Promise.all([
-      this.clientModel.find({}).select('name industry').lean(),
+      this.clientModel.find({}).select('name industry inactive_date').lean(),
       this.productModel.find({}).select('name short_name').lean(),
     ]);
     const clientName = new Map(
       clients.map((c: any) => [String(c._id), c.name as string]),
     );
+    const clientInactiveDates = clientInactiveDatesOf(clients as any[]);
     const productName = new Map(
       products.map((p: any) => [
         String(p._id),
@@ -604,12 +612,23 @@ export class DashboardDrilldownService {
         .lean();
       for (const amc of amcs as any[]) {
         const order = amc.order_id as any;
-        if (order?.status === 'inactive') continue;
+        // Payments dated on or after the order's / client's inactive date are hidden
+        const since = inactiveSince(
+          order,
+          clientInactiveDates.get(refKey(amc.client_id ?? order?.client_id)),
+        );
         for (const p of amc.payments || []) {
           const from = toDate(p.from_date);
-          if (!from || from < start || from > end) continue;
+          // AMC period start, or invoice date when invoiced in a later FY
+          const placed = calc.amcRowDate(p);
+          if (!from || !placed || placed.date < start || placed.date > end)
+            continue;
+          if (isInactiveOn(since, placed.date)) continue;
           push({
-            dateBasis: BASIS_LABEL.amc,
+            dateBasis:
+              placed.basis === 'invoice'
+                ? BASIS_LABEL.amcInvoice
+                : BASIS_LABEL.amc,
             stream: 'amc',
             type: 'AMC',
             // AMC detail page is keyed by the linked order id
@@ -632,7 +651,7 @@ export class DashboardDrilldownService {
             invoiceNumber: p.invoice_number || '',
             invoiceDate: toDate(p.invoice_date),
             receivedDate: toDate(p.received_date),
-            date: from,
+            date: placed.date,
             inRevenueDashboard: !!order?.amc_start_date,
           });
         }
@@ -646,56 +665,21 @@ export class DashboardDrilldownService {
   // Client tables
   // ---------------------------------------------------------------------------
 
-  /** Per-client rows behind the Client Health card: active = activity in the FY (same rules as getClientHealthMetrics). */
+  /** Per-client rows behind the Client Health card: the card's own definition (RevenueCalculatorService.getClientActivity). */
   private async clientHealthTable(
     fiscalYear: number,
     title: string,
     fyLabel: string,
   ): Promise<IDrilldownResponse> {
-    const { start, end } =
-      this.revenueCalculatorService.getFiscalYearRange(fiscalYear);
-
-    const [clients, orders, amcs] = await Promise.all([
-      this.clientModel
-        .find({ deleted: { $ne: true } })
-        .select('name industry')
-        .lean(),
-      this.orderModel
-        .find({
-          'payment_terms.invoice_date': {
-            $gte: start.toISOString(),
-            $lte: end.toISOString(),
-          },
-          deleted: { $ne: true },
-        })
-        .select('client_id')
-        .lean(),
-      (this.amcModel as any)
-        .findWithDeleted()
-        .populate({ path: 'order_id', model: 'Order' })
-        .lean(),
-    ]);
-
-    // Active = an order with a payment term invoiced in the FY, or a non-proforma AMC payment in the FY
-    const active = new Set<string>(
-      (orders as any[]).map((o) => String(o.client_id)),
-    );
-    for (const amc of amcs as any[]) {
-      if (amc.order_id?.status === 'inactive') continue;
-      const inFY = (amc.payments || []).some((p: any) => {
-        if (p.status === PAYMENT_STATUS_ENUM.PROFORMA) return false;
-        const from = toDate(p.from_date);
-        return !!from && from >= start && from <= end;
-      });
-      if (inFY) active.add(String(amc.client_id));
-    }
+    const { clients, activeIds } =
+      await this.revenueCalculatorService.getClientActivity(fiscalYear);
 
     const rows = (clients as any[])
       .map((c) => ({
         _ref: { kind: 'client', id: String(c._id) } as IRowRef,
         clientName: c.name,
         industry: c.industry || '',
-        activity: active.has(String(c._id)) ? 'Active' : 'Inactive',
+        activity: activeIds.has(String(c._id)) ? 'Active' : 'Inactive',
       }))
       .sort(
         (x, y) =>
@@ -706,7 +690,7 @@ export class DashboardDrilldownService {
     return {
       card: 'client-health',
       title,
-      subtitle: `${fyLabel} · Active = order term invoiced or AMC payment in the FY`,
+      subtitle: `${fyLabel} · Active = order term invoiced or AMC payment in the FY, dated before the client's inactive date`,
       filterKeys: ['activity'],
       columns: [
         { key: 'clientName', label: 'Client', type: 'text' },
