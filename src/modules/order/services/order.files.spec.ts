@@ -48,3 +48,52 @@ describe('AMC payment file references', () => {
     expect(amcDoc.payments[0].invoice_document).toBe('k___252604005-Paytm.pdf');
   });
 });
+
+describe('addLicense', () => {
+  it('saves the PO number, PO document and invoice details from payment terms', async () => {
+    const created: any[] = [];
+    const licenseModel: any = jest.fn().mockImplementation((data: any) => {
+      created.push(data);
+      return { ...data, _id: new Types.ObjectId(), save: jest.fn().mockResolvedValue(undefined) };
+    });
+    const service = build({
+      license: licenseModel,
+      amc: {
+        findOne: jest.fn().mockResolvedValue({ _id: 'a1', total_cost: 1000, amount: 200 }),
+        findByIdAndUpdate: jest.fn().mockResolvedValue({}),
+      },
+      order: { findByIdAndUpdate: jest.fn().mockResolvedValue({}) },
+    });
+
+    await service.addLicense('507f1f77bcf86cd799439011', {
+      product_id: '507f1f77bcf86cd799439012',
+      cost_per_license: 1000,
+      total_license: 2,
+      purchase_date: '2026-12-01',
+      purchase_order_number: 'PO-77',
+      purchase_order_document: 'k___po.pdf',
+      payment_terms: [
+        {
+          name: 'Full Payment',
+          percentage_from_base_cost: 100,
+          calculated_amount: 2000,
+          status: 'invoice',
+          invoice_number: 'INV-9',
+          invoice_date: '2026-12-02',
+          invoice_document: 'k___inv.pdf',
+        },
+      ],
+    } as any);
+
+    expect(created[0]).toMatchObject({
+      purchase_order_number: 'PO-77',
+      purchase_order_document: 'k___po.pdf',
+      invoice_number: 'INV-9',
+      payment_status: 'invoice',
+    });
+    expect(created[0].payment_terms[0]).toMatchObject({
+      invoice_number: 'INV-9',
+      invoice_document: 'k___inv.pdf',
+    });
+  });
+});
