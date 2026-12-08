@@ -55,6 +55,7 @@ import {
 } from '@/db/schema/reminders/reminder.schema';
 import { isSameDay } from 'date-fns';
 import * as ExcelJS from 'exceljs';
+import { toAmcStartDate } from '../utils/amc-start-date';
 
 // Define filter options structure
 interface OrderFilterOptions {
@@ -410,6 +411,7 @@ export class OrderService {
         purchase_date: new Date(body.purchased_date),
         pending_balance: body.base_cost,
         total_paid: 0,
+        amc_start_date: toAmcStartDate(body.amc_start_date) ?? undefined,
       };
 
       this.loggerService.log(
@@ -446,9 +448,7 @@ export class OrderService {
         amount: amcAmount,
         products: products,
         amc_percentage: amcPercentage,
-        start_date: body.amc_start_date
-          ? new Date(body.amc_start_date)
-          : undefined,
+        start_date: toAmcStartDate(body.amc_start_date) ?? undefined,
         payments: [],
       });
 
@@ -539,6 +539,13 @@ export class OrderService {
       const orderPayload = {
         ...body,
       };
+
+      // A placeholder (1970 / invalid) AMC start date means "not entered"
+      if ('amc_start_date' in orderPayload) {
+        orderPayload.amc_start_date = toAmcStartDate(
+          orderPayload.amc_start_date,
+        );
+      }
 
       if (orderPayload.payment_terms.length) {
         orderPayload.payment_terms.map((term) => {
@@ -651,9 +658,7 @@ export class OrderService {
 
         let payments = amc?.payments || [];
 
-        const newStartDateCandidate = body?.amc_start_date
-          ? new Date(body.amc_start_date)
-          : null;
+        const newStartDateCandidate = toAmcStartDate(body?.amc_start_date);
 
         const hasStartDateChanged =
           !!newStartDateCandidate &&
@@ -743,9 +748,7 @@ export class OrderService {
           amount: amcAmount,
           products: products,
           amc_percentage: amcPercentage,
-          start_date: body.amc_start_date
-            ? new Date(body.amc_start_date)
-            : amc?.start_date,
+          start_date: newStartDateCandidate ?? amc?.start_date,
           payments,
           amc_start_logs: amcStartLogs,
         });
@@ -3923,6 +3926,13 @@ export class OrderService {
         }),
       );
 
+      if (!toAmcStartDate(order.amc_start_date)) {
+        throw new HttpException(
+          'Please add the AMC start date before adding payments',
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+
       // Get years for comparison
       const currentYear = new Date().getFullYear();
       const amcStartDateYear = new Date(order.amc_start_date).getFullYear();
@@ -4561,7 +4571,7 @@ export class OrderService {
       );
       throw new HttpException(
         error.message || 'Server error',
-        HttpStatus.INTERNAL_SERVER_ERROR,
+        error.status || HttpStatus.INTERNAL_SERVER_ERROR,
       );
     }
   }
@@ -5817,7 +5827,16 @@ export class OrderService {
     }
   }
 
-  async createAmcPaymentsTillYear(amcId: string, tillYear: number) {
+  /**
+   * @param options.createOpening when the AMC has no payments yet, create its
+   *   opening schedule first (single-AMC "Create Payments"). The bulk run leaves
+   *   AMCs without payments untouched.
+   */
+  async createAmcPaymentsTillYear(
+    amcId: string,
+    tillYear: number,
+    options: { createOpening?: boolean } = {},
+  ) {
     try {
       // Validate and convert tillYear
       const validTillYear =
@@ -5881,7 +5900,7 @@ export class OrderService {
       }
 
       const order = amc.order_id as any;
-      if (!order || !order.amc_start_date) {
+      if (!order || !toAmcStartDate(order.amc_start_date)) {
         this.loggerService.error(
           JSON.stringify({
             message:
@@ -5895,25 +5914,46 @@ export class OrderService {
         );
       }
 
-      // Skip if payments array is empty - need at least one payment to continue from
+      // First AMC (no payments yet): create the opening schedule from the AMC
+      // start date exactly as "Review and Add Payments" does, then extend it
+      // to tillYear below. Bulk runs skip such AMCs.
+      let openingPaymentsCreated = 0;
       if (!amc.payments || amc.payments.length === 0) {
+        if (!options.createOpening) {
+          this.loggerService.log(
+            JSON.stringify({
+              message:
+                'createAmcPaymentsTillYear: Skipping AMC with empty payments array',
+              data: { amcId },
+            }),
+          );
+          return {
+            amcId,
+            newPaymentsCreated: 0,
+            totalPayments: 0,
+            tillYear: validTillYear,
+            lastAmcPayment: null,
+            amcStartDate: order.amc_start_date,
+            message:
+              'No payments exist - cannot create future payments without base payment',
+          };
+        }
+        const openingPayments = await this.getAmcReviewByOrderId(
+          String(order._id),
+        );
+        await this.amcModel.findByIdAndUpdate(amc._id, {
+          payments: openingPayments,
+        });
+        amc.payments = openingPayments as any;
+        openingPaymentsCreated = openingPayments.length;
+
         this.loggerService.log(
           JSON.stringify({
             message:
-              'createAmcPaymentsTillYear: Skipping AMC with empty payments array',
-            data: { amcId },
+              'createAmcPaymentsTillYear: Created opening payments for AMC without payments',
+            data: { amcId, openingPaymentsCreated },
           }),
         );
-        return {
-          amcId,
-          newPaymentsCreated: 0,
-          totalPayments: 0,
-          tillYear: validTillYear,
-          lastAmcPayment: null,
-          amcStartDate: order.amc_start_date,
-          message:
-            'No payments exist - cannot create future payments without base payment',
-        };
       }
 
       // Get AMC frequency from client settings or default to yearly (12 months)
@@ -5955,13 +5995,14 @@ export class OrderService {
         );
         return {
           amcId,
-          newPaymentsCreated: 0,
+          newPaymentsCreated: openingPaymentsCreated,
           totalPayments: amc.payments.length,
           tillYear: validTillYear,
           lastAmcPayment: lastPayment,
           amcStartDate: order.amc_start_date,
-          message:
-            'No new payments needed - payments already exist till specified year',
+          message: openingPaymentsCreated
+            ? `Successfully created ${openingPaymentsCreated} new payment(s)`
+            : 'No new payments needed - payments already exist till specified year',
         };
       }
 
@@ -6090,16 +6131,17 @@ export class OrderService {
       // Get the updated AMC to return the latest payment
       const updatedAmc = await this.amcModel.findById(amcId);
 
+      const createdCount = openingPaymentsCreated + newPayments.length;
       return {
         amcId,
-        newPaymentsCreated: newPayments.length,
+        newPaymentsCreated: createdCount,
         totalPayments: currentPaymentsCount,
         tillYear: validTillYear,
         lastAmcPayment: updatedAmc.payments[updatedAmc.payments.length - 1],
         amcStartDate: order.amc_start_date,
         message:
-          newPayments.length > 0
-            ? `Successfully created ${newPayments.length} new payment(s)`
+          createdCount > 0
+            ? `Successfully created ${createdCount} new payment(s)`
             : 'No new payments needed - payments already exist till specified year',
       };
     } catch (error: any) {

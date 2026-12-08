@@ -54,6 +54,8 @@ This applies to ALL AMC iteration sites:
 
 ## Gotchas
 
+- **AMC start date placeholder**: `amc_start_date` / `amc.start_date` of 1970-01-01 means "not entered" (old order-form bug, `new Date(null)`). Read/write through `toAmcStartDate()` (`src/modules/order/utils/amc-start-date.ts`), which maps missing / invalid / epoch to null. Repair script: `docs/fix-epoch-amc-start-date.mongosh.js`.
+- **First AMC payment**: created by "Review and Add Payments" (`getAmcReviewByOrderId` → `addPaymentsIntoAmc`) or single-AMC "Create Payments" (`createAmcPaymentsTillYear(..., { createOpening: true })`). The bulk run (`createAmcPaymentsTillYearForAllAmcs`) deliberately skips AMCs without payments.
 - `customizationModel` does NOT have a `client_id` field. Client must be resolved via `customization.order_id -> order.client_id`.
 - `licenseModel` also lacks `client_id`. Same resolution path.
 - `additionalServiceModel` also lacks `client_id`. Same resolution path.

@@ -726,7 +726,9 @@ export class OrderController {
   @Post('/amc/:id/update-amc-payments')
   async createAmcPayments(@Param('id') id: string, @Body() body: { till_year: number }) {
     console.log(body);
-    return this.orderService.createAmcPaymentsTillYear(id, body.till_year);
+    return this.orderService.createAmcPaymentsTillYear(id, body.till_year, {
+      createOpening: true,
+    });
   }
 
   @Post('/amc/update-amc-payments-for-all-amcs')
