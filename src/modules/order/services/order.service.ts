@@ -60,6 +60,12 @@ import { withFileKeys } from '@/utils/file-key';
 
 /** AMC payment fields that hold an uploaded file. */
 const AMC_PAYMENT_FILE_FIELDS = ['invoice_document', 'purchase_order_document'];
+/** File fields on licences / customizations / additional services (saved as bare keys). */
+const ITEM_FILE_FIELDS = ['purchase_order_document', 'invoice_document'];
+const ADDITIONAL_SERVICE_FILE_FIELDS = [
+  ...ITEM_FILE_FIELDS,
+  'service_document',
+];
 
 // Define filter options structure
 interface OrderFilterOptions {
@@ -967,7 +973,8 @@ export class OrderService {
   }
 
   // License section
-  async addLicense(orderId: string, body: CreateLicenseDto) {
+  async addLicense(orderId: string, rawBody: CreateLicenseDto) {
+    const body = withFileKeys(rawBody, ITEM_FILE_FIELDS);
     try {
       this.loggerService.log(
         JSON.stringify({
@@ -1069,8 +1076,9 @@ export class OrderService {
   // Additional Service
   async addAdditionalService(
     orderId: string,
-    body: CreateAdditionalServiceDto,
+    rawBody: CreateAdditionalServiceDto,
   ) {
+    const body = withFileKeys(rawBody, ADDITIONAL_SERVICE_FILE_FIELDS);
     try {
       this.loggerService.log(
         JSON.stringify({
@@ -1141,7 +1149,8 @@ export class OrderService {
   }
 
   // Customization
-  async addCustomization(orderId: string, body: CreateCustomizationDto) {
+  async addCustomization(orderId: string, rawBody: CreateCustomizationDto) {
+    const body = withFileKeys(rawBody, ITEM_FILE_FIELDS);
     try {
       this.loggerService.log(
         JSON.stringify({
@@ -2837,8 +2846,9 @@ export class OrderService {
 
   async updateAdditionalServiceById(
     id: string,
-    body: CreateAdditionalServiceDto,
+    rawBody: CreateAdditionalServiceDto,
   ) {
+    const body = withFileKeys(rawBody, ADDITIONAL_SERVICE_FILE_FIELDS);
     try {
       this.loggerService.log(
         JSON.stringify({
@@ -2906,7 +2916,8 @@ export class OrderService {
     }
   }
 
-  async updateCustomizationById(id: string, body: CreateCustomizationDto) {
+  async updateCustomizationById(id: string, rawBody: CreateCustomizationDto) {
+    const body = withFileKeys(rawBody, ITEM_FILE_FIELDS);
     try {
       this.loggerService.log(
         JSON.stringify({
@@ -2950,7 +2961,8 @@ export class OrderService {
     }
   }
 
-  async updateLicenseById(id: string, body: CreateLicenseDto) {
+  async updateLicenseById(id: string, rawBody: CreateLicenseDto) {
+    const body = withFileKeys(rawBody, ITEM_FILE_FIELDS);
     try {
       // Destructure all fields from DTO
       const {
@@ -4610,7 +4622,7 @@ export class OrderService {
 
       amc.payments = payments.map((payment) =>
         withFileKeys(payment, AMC_PAYMENT_FILE_FIELDS),
-      ) as any;
+      );
       await amc.save();
 
       this.loggerService.log(

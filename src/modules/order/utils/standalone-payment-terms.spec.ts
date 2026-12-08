@@ -115,6 +115,47 @@ describe('standalone payment terms', () => {
       expect(out.invoice_number).toBe('X1');
     });
 
+    it('stores term invoice documents as bare file keys', () => {
+      const out = buildPaymentTerms(
+        {
+          payment_terms: [
+            {
+              name: 'Advance',
+              percentage_from_base_cost: 50,
+              status: 'invoice',
+              invoice_date: '2025-06-01',
+              invoice_document: 'http://10.0.77.201:3000/v1/files/k___inv.pdf',
+            },
+            {
+              name: 'Balance',
+              percentage_from_base_cost: 50,
+              status: 'to_be_created',
+              invoice_document: 'k___bal&done.pdf',
+            },
+          ],
+        },
+        2000,
+      );
+      expect(out.payment_terms.map((t) => t.invoice_document)).toEqual([
+        'k___inv.pdf',
+        'k___bal&done.pdf',
+      ]);
+      expect(out.invoice_document).toBe('k___inv.pdf');
+    });
+
+    it('stores the legacy body invoice document as a bare file key', () => {
+      const out = buildPaymentTerms(
+        {
+          payment_status: 'invoice',
+          invoice_date: '2025-01-01',
+          invoice_document: 'https://api.test/v1/files/k___a%26b.pdf',
+        },
+        900,
+      );
+      expect(out.payment_terms[0].invoice_document).toBe('k___a&b.pdf');
+      expect(out.invoice_document).toBe('k___a&b.pdf');
+    });
+
     it('builds one term from legacy body fields when no terms are sent', () => {
       const out = buildPaymentTerms(
         {

@@ -2,6 +2,7 @@ import {
   PAYMENT_STATUS_ENUM,
   normalizePaymentStatus,
 } from '@/common/types/enums/order.enum';
+import { toFileKey } from '@/utils/file-key';
 
 /**
  * Payment terms for standalone licenses / customizations.
@@ -148,7 +149,8 @@ export function buildPaymentTerms(
     calculated_amount: termAmount(t, baseAmount),
     invoice_number: t.invoice_number || undefined,
     invoice_date: toDate(t.invoice_date) ?? null,
-    invoice_document: t.invoice_document || undefined,
+    // Stored as a bare file key; the API builds the link when reading
+    invoice_document: toFileKey(t.invoice_document) || undefined,
     status: normalizePaymentStatus(
       t.status || PAYMENT_STATUS_ENUM.TO_BE_CREATED,
     ),
