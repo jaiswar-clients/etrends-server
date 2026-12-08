@@ -1,5 +1,6 @@
 import { ConfigService } from '@/common/config/services/config.service';
 import { LoggerService } from '@/common/logger/services/logger.service';
+import { toFileKey } from '@/utils/file-key';
 import { Injectable, BadRequestException } from '@nestjs/common';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -24,13 +25,18 @@ export class StorageService {
       return null;
     }
 
-    // Legacy rows may already contain an absolute URL instead of a file key.
-    if (/^https?:\/\//i.test(filename)) {
-      return filename;
+    // Stored references may be absolute URLs (legacy rows, wrong APP_URL):
+    // use only the key after /v1/files/. Other absolute URLs stay as they are.
+    const key = toFileKey(filename);
+    if (/^https?:\/\//i.test(key)) {
+      return key;
+    }
+    // A key is a single file name; never let it point outside FILES_PATH.
+    if (key.includes('/') || key.includes('\\') || key.startsWith('..')) {
+      return null;
     }
 
-    const filePath = path.join(this.filesPath, filename);
-    
+    const filePath = path.join(this.filesPath, key);
     if (!fs.existsSync(filePath)) {
       return null;
     }
@@ -40,7 +46,7 @@ export class StorageService {
       '',
     );
 
-    return `${appUrl}/v1/files/${filename}`;
+    return `${appUrl}/v1/files/${encodeURIComponent(key)}`;
   }
 
   delete(filename: string): void {
