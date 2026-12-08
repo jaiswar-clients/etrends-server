@@ -4175,7 +4175,6 @@ export class OrderService {
         );
       }
 
-      console.log(payments);
       // Ensure the most recent payment is marked as pending
       payments[payments.length - 1].status = PAYMENT_STATUS_ENUM.TO_BE_CREATED;
 
