@@ -306,6 +306,73 @@ describe('ClientService.getClientIdsInFY standalone items', () => {
   });
 });
 
+describe('ClientService.getClientIdsInFY clients created in the FY', () => {
+  const [fresh, old, later, freshInactive, withOrder] = [oid(), oid(), oid(), oid(), oid()];
+  const service = build({
+    client: {
+      find: jest.fn(() =>
+        chain([
+          // A client created inside FY 2026-27 with no orders is Active by rule
+          { _id: fresh, createdAt: d('2026-12-08T10:00:00.000Z') },
+          // Created before the FY, nothing else
+          { _id: old, createdAt: d('2025-12-08T10:00:00.000Z') },
+          // Created after the FY
+          { _id: later, createdAt: d('2027-04-02T10:00:00.000Z') },
+          // Created in the FY, but not before its Inactive Date
+          { _id: freshInactive, createdAt: d('2026-12-08T10:00:00.000Z'), inactive_date: d('2026-06-01') },
+          // Created before the FY; its only FY activity is an order, so it counts once
+          { _id: withOrder, createdAt: d('2025-02-01T10:00:00.000Z') },
+        ]),
+      ),
+    },
+    order: {
+      find: jest.fn(() =>
+        chain([
+          {
+            _id: oid(),
+            client_id: String(withOrder),
+            status: 'active',
+            purchased_date: d('2026-06-01'),
+            payment_terms: [],
+          },
+        ]),
+      ),
+    },
+    amc: { find: jest.fn(() => chain([])) },
+  });
+
+  it('counts a client created in the FY even without any order', async () => {
+    const ids = await service.getClientIdsInFY(2026);
+
+    expect(ids.has(String(fresh))).toBe(true);
+  });
+
+  it('does not count a client created before the FY with no activity in it', async () => {
+    const ids = await service.getClientIdsInFY(2026);
+
+    expect(ids.has(String(old))).toBe(false);
+    expect(ids.has(String(later))).toBe(false);
+  });
+
+  it('applies the client Inactive Date: a client created on or after it does not count', async () => {
+    const ids = await service.getClientIdsInFY(2026);
+
+    expect(ids.has(String(freshInactive))).toBe(false);
+  });
+
+  it('still counts clients through their orders', async () => {
+    const ids = await service.getClientIdsInFY(2026);
+
+    expect([...ids].sort()).toEqual([fresh, withOrder].map(String).sort());
+  });
+
+  it('uses April to March for the creation date', async () => {
+    // Created 2026-12-08: FY 2025-26 ended 2026-03-31, FY 2026-27 started 2026-04-01
+    expect((await service.getClientIdsInFY(2025)).has(String(fresh))).toBe(false);
+    expect((await service.getClientIdsInFY(2026)).has(String(fresh))).toBe(true);
+  });
+});
+
 describe('ClientService.getAllClients status and financial year together', () => {
   it('ANDs both _id conditions, so a client must match the status and have activity in the FY', async () => {
     const [a, b] = [oid(), oid()];

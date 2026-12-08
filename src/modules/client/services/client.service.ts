@@ -204,14 +204,15 @@ export class ClientService {
   }
 
   /**
-   * Clients with activity in a financial year (April to March), the same
-   * activity the Purchases FY filter counts: an order purchased in it, an order
-   * payment term invoiced in it, a standalone licence / customization /
-   * additional service dated in it (its invoice date, a payment term's invoice
-   * date or its purchase date) or an AMC payment period overlapping it.
-   * Activity dated on or after the order's / client's inactive date does not
-   * count. Standalone items have no client_id: the client is the one of the
-   * item's order.
+   * Clients with activity in a financial year (April to March): a client
+   * created in it (a new client without orders is Active by rule and must
+   * show), an order purchased in it, an order payment term invoiced in it, a
+   * standalone licence / customization / additional service dated in it (its
+   * invoice date, a payment term's invoice date or its purchase date) or an AMC
+   * payment period overlapping it. This is not the Purchases FY filter, which
+   * works per order. Activity dated on or after the order's / client's
+   * inactive date does not count. Standalone items have no client_id: the
+   * client is the one of the item's order.
    */
   async getClientIdsInFY(financialYear: number): Promise<Set<string>> {
     const fyStart = new Date(financialYear, 3, 1);
@@ -232,9 +233,15 @@ export class ClientService {
         .toArray();
     const [clients, orders, amcs, licenses, customizations, additionalServices] =
       await Promise.all([
+        // Clients with an Inactive Date, or created in the FY
         this.clientModel
-          .find({ inactive_date: { $ne: null } })
-          .select('inactive_date')
+          .find({
+            $or: [
+              { inactive_date: { $ne: null } },
+              { createdAt: { $gte: fyStart, $lte: fyEnd } },
+            ],
+          })
+          .select('inactive_date createdAt')
           .lean(),
         this.orderModel
           .find({})
@@ -261,6 +268,14 @@ export class ClientService {
     };
     const clientIds = new Set<string>();
     const orderById = new Map<string, any>();
+
+    // A client created in the FY counts, unless created on or after its Inactive Date
+    for (const client of clients as any[]) {
+      const since = clientInactiveDates.get(refKey(client._id)) ?? null;
+      if (countsInFY(client.createdAt, since)) {
+        clientIds.add(refKey(client._id));
+      }
+    }
 
     for (const order of orders as any[]) {
       orderById.set(refKey(order._id), order);
