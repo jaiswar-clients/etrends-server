@@ -199,6 +199,44 @@ describe('Clients (ClientService)', () => {
     });
   });
 
+  describe('deleteClient: parent company', () => {
+    it('refuses a parent company that still has child companies and deletes nothing; once the child is deleted the parent can go', async () => {
+      h.allowErrors();
+      const parent = await h.fx.client({
+        name: 'Group Holdings',
+        is_parent_company: true,
+      });
+      const child = await h.fx.client({
+        name: 'Group Subsidiary',
+        parent_company_id: parent._id,
+      });
+      await h.models.client.updateOne(
+        { _id: parent._id },
+        { $push: { child_companies: child._id } },
+      );
+
+      await expect(
+        h.clientService.deleteClient(String(parent._id)),
+      ).rejects.toMatchObject({
+        status: 400,
+        message:
+          'Cannot delete parent company with existing child companies. Please delete or reassign child companies first.',
+      });
+      expect((await h.fx.raw(h.models.client, parent._id)).deleted).toBe(false);
+      expect((await h.fx.raw(h.models.client, child._id)).deleted).toBe(false);
+
+      // deleting the child takes it off the parent's list, which frees the parent
+      await h.clientService.deleteClient(String(child._id));
+      expect(
+        (await h.fx.raw(h.models.client, parent._id)).child_companies,
+      ).toEqual([]);
+      await expect(
+        h.clientService.deleteClient(String(parent._id)),
+      ).resolves.toMatchObject({ deletedId: String(parent._id) });
+      expect((await h.fx.raw(h.models.client, parent._id)).deleted).toBe(true);
+    });
+  });
+
   describe('auditor counts', () => {
     it('base seats of active orders plus licences bought on them; inactive and deleted orders, deleted licences and other clients do not count', async () => {
       const { fx } = h;
@@ -294,6 +332,7 @@ describe('Clients (ClientService)', () => {
         String(client._id),
       );
 
+      // Current behaviour, pending a product decision: total_profit and revenue_breakdown exclude training_and_implementation_cost while balance includes it.
       expect(profit.total_profit).toBe(
         1_000_000 + 100_000 + 30_000 + 20_000 + 100_000,
       );

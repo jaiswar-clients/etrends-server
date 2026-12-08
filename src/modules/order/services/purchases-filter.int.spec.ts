@@ -221,6 +221,61 @@ describe('Purchases list: financial year, inactive window, client and product fi
     expectOrders(await idsOf({ ...FY26, types: 'amc' }), w.p3);
   });
 
+  describe('orders purchased long before the FY, matched only through a sub-item or the AMC start date', () => {
+    const baseFy26 = () => [w.p1, w.p2, w.p3, w.p4, w.p8, w.p10];
+    const purchasedIn2023 = async (clientName: string) => {
+      const client = await h.fx.client({ name: clientName });
+      const order = await h.fx.order(client, {
+        purchased_date: ist('2023-04-01'),
+      });
+      return { client, order };
+    };
+
+    it('a customization invoiced in the FY matches, one dated before it does not', async () => {
+      const invoiced = await purchasedIn2023('Customization invoiced');
+      await h.fx.customization(invoiced.order, {
+        purchased_date: ist('2025-01-01'),
+        invoice_date: ist('2026-09-01'),
+      }); // only its invoice date is in the FY
+      const before = await purchasedIn2023('Customization before the FY');
+      await h.fx.customization(before.order, {
+        purchased_date: ist('2025-01-01'),
+        invoice_date: ist('2025-02-01'),
+      });
+
+      expectOrders(await idsOf(FY26), ...baseFy26(), invoiced.order);
+    });
+
+    it('an additional service purchased in the FY matches, one dated before it does not', async () => {
+      const inFy = await purchasedIn2023('Service purchased in the FY');
+      await h.fx.additionalService(inFy.order, {
+        purchased_date: ist('2026-11-15'),
+      }); // no invoice date: matched by its purchase date
+      const before = await purchasedIn2023('Service before the FY');
+      await h.fx.additionalService(before.order, {
+        purchased_date: ist('2025-02-01'),
+      });
+
+      expectOrders(await idsOf(FY26), ...baseFy26(), inFy.order);
+    });
+
+    it('an AMC whose start date is in the FY matches even when none of its payment periods is; one that started before it does not', async () => {
+      const oldPeriod = () => [
+        h.fx.amcPayment('2024-01-01', '2025-01-01', 'paid', 200_000),
+      ];
+      const inFy = await purchasedIn2023('AMC started in the FY');
+      await h.fx.amc(inFy.client, inFy.order, oldPeriod(), {
+        start_date: ist('2026-06-01'),
+      });
+      const before = await purchasedIn2023('AMC started before the FY');
+      await h.fx.amc(before.client, before.order, oldPeriod(), {
+        start_date: ist('2025-06-01'),
+      });
+
+      expectOrders(await idsOf(FY26), ...baseFy26(), inFy.order);
+    });
+  });
+
   it('shows the client name and the licences dated in the FY; paging counts every match', async () => {
     const first = await list(FY26, 1, 4);
     expect(first.pagination).toEqual({

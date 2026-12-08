@@ -1,5 +1,11 @@
 import { useHarness } from '@test/support/harness';
-import { daysAgo, daysFromNow, freezeToday, ist } from '@test/support/dates';
+import {
+  DAY,
+  daysAgo,
+  daysFromNow,
+  freezeToday,
+  ist,
+} from '@test/support/dates';
 
 // Which orders and AMCs the internal team is reminded about. The mail service is
 // a stub (h.mail.sendMail): no e-mail is ever sent from a test.
@@ -25,6 +31,7 @@ describe('Reminders (ReminderService)', () => {
   };
   const storedReminders = () => h.models.reminder.collection.find({}).toArray();
   const mails = () => h.mail.sendMail.mock.calls.map((call) => call[0]);
+  const MINUTE = 60 * 1000;
 
   describe('AMC payments overdue (checkAMCPendingPaymentsAndSendReminder)', () => {
     beforeEach(() => freezeToday('2026-12-09'));
@@ -117,7 +124,7 @@ describe('Reminders (ReminderService)', () => {
     });
   });
 
-  describe('reminder throttle: the same reminder at most once every 7 days', () => {
+  describe('reminder throttle: the same reminder is not sent again until more than 7 days after its last send', () => {
     // real clock: reminder rows carry real createdAt / updatedAt values
     const seedWithReminder = async (sentDaysAgo: {
       created: number;
@@ -156,19 +163,46 @@ describe('Reminders (ReminderService)', () => {
       return seeded;
     };
 
-    it('waits 7 days from the LAST send, not from the first one', async () => {
+    it('waits more than 7 days from the LAST send, not from the first one', async () => {
       // Past behaviour: the check read createdAt, so after the first week the team was mailed on every run (every 5 hours)
       await seedWithReminder({ created: 30, updated: 2 });
       await h.reminderService.checkAMCPendingPaymentsAndSendReminder();
       expect(mails()).toHaveLength(0);
     });
 
-    it('sends again once 7 days have passed since the last send and counts the attempt', async () => {
+    it('sends again once more than 7 days have passed since the last send, counts the attempt and records the new send time', async () => {
       await seedWithReminder({ created: 30, updated: 9 });
       await h.reminderService.checkAMCPendingPaymentsAndSendReminder();
       expect(mails()).toHaveLength(1);
       const [reminder] = await storedReminders();
       expect(reminder.total_attempts).toBe(2);
+      // updatedAt is the time of the last send (the throttle counts from it); createdAt stays the first send
+      expect(Date.now() - reminder.updatedAt.getTime()).toBeLessThan(MINUTE);
+      expect(Date.now() - reminder.createdAt.getTime()).toBeGreaterThan(
+        29 * DAY,
+      );
+      expect(Date.now() - reminder.createdAt.getTime()).toBeLessThan(31 * DAY);
+
+      // so the next run, moments later, stays quiet
+      await h.reminderService.checkAMCPendingPaymentsAndSendReminder();
+      expect(mails()).toHaveLength(1);
+      expect((await storedReminders())[0].total_attempts).toBe(2);
+    });
+
+    it('counts whole days since the last send: still quiet at 7.5 days, sent again at 8.1 days', async () => {
+      // Current behaviour: the check skips while floor(days) <= 7, so "more than 7 days"
+      // means the next send is 8 full days after the last one.
+      await seedWithReminder({ created: 30, updated: 7.5 });
+      await h.reminderService.checkAMCPendingPaymentsAndSendReminder();
+      expect(mails()).toHaveLength(0);
+
+      // the same reminder, its last send now 8.1 days ago
+      await h.models.reminder.collection.updateOne(
+        {},
+        { $set: { updatedAt: daysAgo(8.1) } },
+      );
+      await h.reminderService.checkAMCPendingPaymentsAndSendReminder();
+      expect(mails()).toHaveLength(1);
     });
   });
 
@@ -223,15 +257,21 @@ describe('Reminders (ReminderService)', () => {
   describe('upcoming AMC payments (checkAMCUpcomingPaymentsAndSendReminder)', () => {
     it('reminds about to-be-created payments that start next month, not this month or the month after', async () => {
       freezeToday('2026-12-09');
-      await seedPending([
-        h.fx.amcPayment('2027-01-05', '2028-01-05', 'to_be_created', 200_000),
-      ]);
-      await seedPending([
-        h.fx.amcPayment('2026-12-20', '2027-12-20', 'to_be_created', 200_000),
-      ]);
-      await seedPending([
-        h.fx.amcPayment('2027-02-05', '2028-02-05', 'to_be_created', 200_000),
-      ]);
+      await seedPending(
+        [h.fx.amcPayment('2027-01-05', '2028-01-05', 'to_be_created', 200_000)],
+        {},
+        { name: 'Due next month' },
+      );
+      await seedPending(
+        [h.fx.amcPayment('2026-12-20', '2027-12-20', 'to_be_created', 200_000)],
+        {},
+        { name: 'Due this month' },
+      );
+      await seedPending(
+        [h.fx.amcPayment('2027-02-05', '2028-02-05', 'to_be_created', 200_000)],
+        {},
+        { name: 'Due in two months' },
+      );
 
       await h.reminderService.checkAMCUpcomingPaymentsAndSendReminder();
 
@@ -239,6 +279,7 @@ describe('Reminders (ReminderService)', () => {
       expect(mails()[0]).toMatchObject({
         template: 'amc-upcoming-reminder',
         email: 'team@example.com',
+        context: { client: 'Due next month' },
       });
     });
   });
