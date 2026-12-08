@@ -142,6 +142,21 @@ describe('OrderService inactive date rule: AMC list', () => {
     expect(res.data.data[0].payments).toHaveLength(2);
   });
 
+  it('excludes an order that is inactive with no date on record, with or without a date range', async () => {
+    const undated = { _id: new Types.ObjectId(), status: 'inactive' };
+
+    const inRange = await list([amcDoc(acme, undated, payments)], {
+      startDate: '2023-04-01',
+      endDate: '2024-03-31',
+    });
+    const allYears = await list([amcDoc(acme, undated, payments)]);
+
+    expect(inRange.data.pagination.total).toBe(0);
+    expect(inRange.data.total_amount.total).toBe(0);
+    expect(allYears.data.pagination.total).toBe(0);
+    expect(allYears.data.total_amount.total).toBe(0);
+  });
+
   it('queries every existing order, not only those with status active', async () => {
     const orderModel = {
       find: jest.fn(() => ({ distinct: () => Promise.resolve([]) })),
@@ -434,6 +449,44 @@ describe('OrderService inactive date rule: outstanding payments', () => {
     });
   });
 
+  it('excludes an order that is inactive with no date on record: terms, customizations and AMC payments', async () => {
+    const undated = {
+      _id: new Types.ObjectId(),
+      client_id: acme._id,
+      products: [],
+      status: 'inactive', // no status_logs entry, no cancelled_at
+    };
+    const rows = await run({
+      orders: [
+        orderOf(acme, {
+          ...undated,
+          payment_terms: [term('2023-06-10T00:00:00.000Z', 1000)],
+        }),
+      ],
+      customizations: [
+        {
+          _id: new Types.ObjectId(),
+          order_id: undated,
+          product_id: null,
+          cost: 900,
+          payment_status: 'invoice',
+          invoice_date: new Date('2023-05-05'),
+        },
+      ],
+      amcs: [
+        {
+          _id: new Types.ObjectId(),
+          client_id: acme,
+          order_id: undated,
+          products: [],
+          payments: [payment('2023-05-01', 'invoice', 300)],
+        },
+      ],
+    });
+
+    expect(rows).toEqual([]);
+  });
+
   it('applies the rule to AMC payments and to customizations of an inactive order', async () => {
     const inactiveOrder = {
       _id: new Types.ObjectId(),
@@ -618,6 +671,51 @@ describe('OrderService inactive date rule: Purchases filter', () => {
       orderActiveBeforeFilter(start),
       { client_id: { $nin: [String(inactiveClient), inactiveClient] } },
     ]);
+  });
+
+  it('an open range (end date only) matches by the upper bound alone and hides nothing', async () => {
+    const { service, order, amc, client } = setup();
+
+    const { filterQuery } = await filterFor(service, { endDate: end });
+
+    expect(order.collection.find).toHaveBeenCalledWith({
+      purchased_date: { $lte: end },
+    });
+    expect(order.collection.find).toHaveBeenCalledWith({
+      $or: [
+        {
+          payment_terms: {
+            $elemMatch: { invoice_date: { $lte: end.toISOString() } },
+          },
+        },
+        { payment_terms: { $elemMatch: { invoice_date: { $lte: end } } } },
+      ],
+    });
+    expect(amc.find).toHaveBeenCalledWith({
+      $or: [
+        { start_date: { $lte: end } },
+        { payments: { $elemMatch: { from_date: { $lte: end } } } },
+      ],
+    });
+    expect(filterQuery._id.$in.map(String).sort()).toEqual(
+      Object.values(ids).map(String).sort(),
+    );
+    // no start date: nothing went inactive "before the range starts"
+    expect(filterQuery.$and).toBeUndefined();
+    expect(client.find).not.toHaveBeenCalled();
+  });
+
+  it('the AMC type without a date range filters by having an AMC, with no payment period match', async () => {
+    const { service, amc, order } = setup();
+
+    const { filterQuery } = await filterFor(service, { types: 'amc' });
+
+    expect(amc.find).not.toHaveBeenCalled();
+    expect(order.collection.find).not.toHaveBeenCalled();
+    expect(filterQuery.$or).toEqual([{ amc_id: { $exists: true, $ne: null } }]);
+    expect(JSON.stringify(filterQuery)).not.toContain('$elemMatch');
+    expect(filterQuery._id).toBeUndefined();
+    expect(filterQuery.$and).toBeUndefined();
   });
 
   it('applies no inactive filter to All Years, or when cancelled orders are requested', async () => {
