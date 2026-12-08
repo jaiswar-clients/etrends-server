@@ -39,16 +39,26 @@ export class StorageService {
     }
 
     const filePath = path.join(this.filesPath, key);
-    if (!this.isRegularFile(filePath)) {
-      return null;
-    }
-
     const appUrl = String(this.configService.get('APP_URL') || '').replace(
       /\/+$/,
       '',
     );
+    const link = `${appUrl}/v1/files/${encodeURIComponent(key)}`;
 
-    return `${appUrl}/v1/files/${encodeURIComponent(key)}`;
+    // Keep the reference even when the file is missing: returning null would
+    // make the client blank the field and a later save would store "".
+    if (!fs.existsSync(filePath)) {
+      this.loggerService.warn(
+        `Stored file missing on disk, keeping reference: ${key}`,
+        'StorageService',
+      );
+      return link;
+    }
+    if (!this.isRegularFile(filePath)) {
+      return null;
+    }
+
+    return link;
   }
 
   /** A key is a single file name; it must never point outside FILES_PATH. */

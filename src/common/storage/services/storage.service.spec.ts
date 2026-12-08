@@ -16,6 +16,7 @@ describe('StorageService.get', () => {
   let dir: string;
   let siblingDir: string;
   let service: StorageService;
+  let logger: { log: jest.Mock; warn: jest.Mock; error: jest.Mock };
 
   beforeEach(() => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'files-'));
@@ -27,7 +28,7 @@ describe('StorageService.get', () => {
       get: (key: string) =>
         ({ FILES_PATH: dir, APP_URL: 'http://api.test/' })[key],
     };
-    const logger = { log: jest.fn(), error: jest.fn() };
+    logger = { log: jest.fn(), warn: jest.fn(), error: jest.fn() };
     service = new StorageService(config as any, logger as any);
   });
 
@@ -63,11 +64,20 @@ describe('StorageService.get', () => {
     );
   });
 
-  it('returns null for a missing file, also behind a legacy URL', () => {
-    expect(service.get('k___missing.pdf')).toBeNull();
+  it('keeps the API link for a missing file and warns, never returns null', () => {
+    expect(service.get('k___missing.pdf')).toBe(
+      'http://api.test/v1/files/k___missing.pdf',
+    );
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.stringContaining('k___missing.pdf'),
+      'StorageService',
+    );
+  });
+
+  it('keeps the API link for a legacy URL whose file is missing', () => {
     expect(
-      service.get('http://10.0.77.201:3000/v1/files/k___gone.pdf'),
-    ).toBeNull();
+      service.get('http://10.0.77.201:3000/v1/files/k___missing.pdf'),
+    ).toBe('http://api.test/v1/files/k___missing.pdf');
   });
 
   it('returns null for an empty key', () => {

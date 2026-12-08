@@ -521,7 +521,7 @@ export class ReminderService {
                 (1000 * 60 * 60 * 24),
             ),
             link: `${this.configService.get('CLIENT_URL')}/amc/${amc.order_id}`,
-            updateLink: `${this.configService.get('APP_URL')}/amc/${amc.order_id}/update-payment/${payment._id}`,
+            updateLink: `${this.configService.get('CLIENT_URL')}/amc/${amc.order_id}`,
           };
         });
       })
