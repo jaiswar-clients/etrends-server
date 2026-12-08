@@ -68,7 +68,10 @@ describe('Client Health', () => {
     ] as any[];
     const calc = new (RevenueCalculatorService as any)(...models);
     const drilldown = new (DashboardDrilldownService as any)(...models, calc);
-    return { calc: calc as RevenueCalculatorService, drilldown: drilldown as DashboardDrilldownService };
+    return {
+      calc: calc as RevenueCalculatorService,
+      drilldown: drilldown as DashboardDrilldownService,
+    };
   };
 
   it('counts only non-deleted, non-parent clients and never more active than listed', async () => {
@@ -91,8 +94,12 @@ describe('Client Health', () => {
     const { calc } = build({
       orders: [order(ids.a, [term('2024-06-15T00:00:00.000Z')])], // other FY
       amcs: [
-        amcOf(ids.b, { status: 'active' }, [amcPayment('2023-09-01', 'to_be_created')]),
-        amcOf(ids.c, { status: 'active' }, [amcPayment('2023-09-01', 'proforma')]),
+        amcOf(ids.b, { status: 'active' }, [
+          amcPayment('2023-09-01', 'to_be_created'),
+        ]),
+        amcOf(ids.c, { status: 'active' }, [
+          amcPayment('2023-09-01', 'proforma'),
+        ]),
       ],
     });
 
@@ -141,19 +148,70 @@ describe('Client Health', () => {
     expect(result.activeClients).toBe(1); // only Beta
   });
 
+  it('counts overdue only for listed clients: not parent companies or deleted clients', async () => {
+    const overdueTerm = term('2023-01-15T00:00:00.000Z'); // invoiced, unpaid, long overdue
+    const overdueAmc = {
+      ...amcPayment('2023-01-01', 'invoice'),
+      invoice_date: new Date('2023-01-15'),
+    };
+    const { calc } = build({
+      orders: [
+        order(ids.a, [overdueTerm]),
+        order(ids.parent, [overdueTerm]), // parent company: not listed
+        order(ids.ghost, [overdueTerm]), // deleted client: not listed
+      ],
+      amcs: [
+        amcOf(ids.b, { status: 'active' }, [overdueAmc]),
+        amcOf(ids.parent, { status: 'active' }, [overdueAmc]),
+        amcOf(ids.ghost, { status: 'active' }, [overdueAmc]),
+      ],
+    });
+
+    const result = await calc.getClientHealthMetrics(2023);
+
+    // Acme (order) and Beta (AMC) only
+    expect(result.overdueClients.over90Days).toBe(2);
+  });
+
+  it('keeps applying the inactive rule to overdue terms of listed clients', async () => {
+    const overdueTerm = term('2023-01-15T00:00:00.000Z');
+    const { calc } = build({
+      orders: [
+        order(ids.a, [overdueTerm]),
+        // inactive since before the term was invoiced: not overdue
+        order(ids.c, [overdueTerm], {
+          status: 'inactive',
+          status_logs: [{ to: 'inactive', date: new Date('2022-12-01') }],
+        }),
+      ],
+    });
+
+    const result = await calc.getClientHealthMetrics(2023);
+
+    expect(result.overdueClients.over90Days).toBe(1); // only Acme
+  });
+
   it('the card and its drill-down table agree', async () => {
     const { calc, drilldown } = build({
       orders: [order(ids.a, [term('2023-06-15T00:00:00.000Z')])],
-      amcs: [amcOf(ids.b, { status: 'active' }, [amcPayment('2023-09-01', 'paid')])],
+      amcs: [
+        amcOf(ids.b, { status: 'active' }, [amcPayment('2023-09-01', 'paid')]),
+      ],
     });
 
     const card = await calc.getClientHealthMetrics(2023);
-    const table = await drilldown.getDrilldown({ card: 'client-health', fiscalYear: 2023 });
+    const table = await drilldown.getDrilldown({
+      card: 'client-health',
+      fiscalYear: 2023,
+    });
 
     const active = table.rows.filter((r: any) => r.activity === 'Active');
     expect(table.rows).toHaveLength(card.totalClients);
     expect(active).toHaveLength(card.activeClients);
-    expect(active.map((r: any) => r.clientName).sort()).toEqual(['Acme', 'Beta']);
+    expect(active.map((r: any) => r.clientName).sort()).toEqual([
+      'Acme',
+      'Beta',
+    ]);
     expect(table.rows.map((r: any) => r.clientName)).not.toContain('Holding');
   });
 });

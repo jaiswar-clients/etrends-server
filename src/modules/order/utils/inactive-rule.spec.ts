@@ -57,17 +57,29 @@ describe('orderInactiveSince', () => {
     expect(
       orderInactiveSince({
         status: 'inactive',
-        status_logs: [{ to: 'inactive', date: 'not a date' }, { to: 'inactive' }],
+        status_logs: [
+          { to: 'inactive', date: 'not a date' },
+          { to: 'inactive' },
+        ],
         cancelled_at: d('2026-02-10'),
       }),
     ).toEqual(d('2026-02-10'));
   });
 
   it('treats an inactive order with no date on record as inactive from the beginning', () => {
-    expect(orderInactiveSince({ status: 'inactive' })).toBe(INACTIVE_FROM_ALWAYS);
+    expect(orderInactiveSince({ status: 'inactive' })).toBe(
+      INACTIVE_FROM_ALWAYS,
+    );
     expect(orderInactiveSince({ status: 'inactive', status_logs: [] })).toBe(
       INACTIVE_FROM_ALWAYS,
     );
+  });
+
+  it('shares one immutable "from the beginning" date', () => {
+    expect(Object.isFrozen(INACTIVE_FROM_ALWAYS)).toBe(true);
+    INACTIVE_FROM_ALWAYS.setTime(Date.now());
+    INACTIVE_FROM_ALWAYS.setFullYear(2099);
+    expect(INACTIVE_FROM_ALWAYS.getTime()).toBe(0);
   });
 });
 
@@ -79,11 +91,15 @@ describe('inactiveSince', () => {
 
   it('takes the earlier of the order date and the client Inactive Date', () => {
     expect(inactiveSince(order, d('2026-03-31'))).toEqual(d('2026-01-15'));
-    expect(inactiveSince(order, '2025-11-30T00:00:00.000Z')).toEqual(d('2025-11-30'));
+    expect(inactiveSince(order, '2025-11-30T00:00:00.000Z')).toEqual(
+      d('2025-11-30'),
+    );
   });
 
   it('uses the client Inactive Date alone for an active order', () => {
-    expect(inactiveSince({ status: 'active' }, d('2026-03-31'))).toEqual(d('2026-03-31'));
+    expect(inactiveSince({ status: 'active' }, d('2026-03-31'))).toEqual(
+      d('2026-03-31'),
+    );
     expect(inactiveSince(null, d('2026-03-31'))).toEqual(d('2026-03-31'));
   });
 
@@ -123,7 +139,12 @@ describe('client Inactive Dates', () => {
   const c = { _id: 'c3', inactive_date: null };
 
   it('clientInactiveDatesOf keeps only clients with a real date', () => {
-    const map = clientInactiveDatesOf([a, b, c, { _id: 'c4', inactive_date: 'nope' }]);
+    const map = clientInactiveDatesOf([
+      a,
+      b,
+      c,
+      { _id: 'c4', inactive_date: 'nope' },
+    ]);
     expect([...map.entries()]).toEqual([['c1', d('2026-03-31')]]);
     expect(clientInactiveDatesOf(undefined).size).toBe(0);
   });
@@ -148,7 +169,9 @@ describe('orderActiveBeforeFilter', () => {
     expect(orderActiveBeforeFilter(start)).toEqual({
       $or: [
         { status: { $ne: 'inactive' } },
-        { status_logs: { $elemMatch: { to: 'inactive', date: { $gt: start } } } },
+        {
+          status_logs: { $elemMatch: { to: 'inactive', date: { $gt: start } } },
+        },
         { cancelled_at: { $gt: start } },
       ],
     });

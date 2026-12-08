@@ -1,4 +1,3 @@
-// server/src/modules/order/utils/inactive-rule.ts
 import { ORDER_STATUS_ENUM } from '@/common/types/enums/order.enum';
 
 /**
@@ -14,14 +13,28 @@ import { ORDER_STATUS_ENUM } from '@/common/types/enums/order.enum';
  * When both exist the earlier one applies.
  */
 
-/** Inactive date of an order marked inactive without any date on record. */
-export const INACTIVE_FROM_ALWAYS = new Date(0);
+/**
+ * Inactive date of an order marked inactive without any date on record.
+ * Shared by every caller, so it is frozen. Object.freeze alone does not stop a
+ * Date's set* methods (they write an internal slot), so those are disabled too.
+ */
+export const INACTIVE_FROM_ALWAYS: Date = (() => {
+  const date = new Date(0);
+  for (const name of Object.getOwnPropertyNames(Date.prototype)) {
+    if (name.startsWith('set')) {
+      Object.defineProperty(date, name, { value: () => date.getTime() });
+    }
+  }
+  return Object.freeze(date);
+})();
 
 export interface IInactiveOrderLike {
   status?: string | null;
-  status_logs?: Array<{ to?: string | null; date?: Date | string | null }> | null;
+  status_logs?: Array<{
+    to?: string | null;
+    date?: Date | string | null;
+  }> | null;
   cancelled_at?: Date | string | null;
-  client_id?: unknown;
 }
 
 export const toValidDate = (value: unknown): Date | null => {
@@ -54,7 +67,8 @@ export const inactiveSince = (
 ): Date | null => {
   const fromOrder = orderInactiveSince(order);
   const fromClient = toValidDate(clientInactiveDate);
-  if (fromOrder && fromClient) return fromOrder < fromClient ? fromOrder : fromClient;
+  if (fromOrder && fromClient)
+    return fromOrder < fromClient ? fromOrder : fromClient;
   return fromOrder ?? fromClient;
 };
 

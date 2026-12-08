@@ -13,7 +13,9 @@ describe('CreateNewClientDto inactive_date', () => {
     const dto = parse({ inactive_date: '2026-06-30T18:30:00.000Z' });
     expect(await validate(dto)).toHaveLength(0);
     expect(dto.inactive_date).toBeInstanceOf(Date);
-    expect((dto.inactive_date as Date).toISOString()).toBe('2026-06-30T18:30:00.000Z');
+    expect((dto.inactive_date as Date).toISOString()).toBe(
+      '2026-06-30T18:30:00.000Z',
+    );
   });
 
   it('accepts null (clearing the date) and a missing value', async () => {

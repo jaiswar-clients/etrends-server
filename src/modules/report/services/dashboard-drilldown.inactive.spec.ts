@@ -24,7 +24,11 @@ describe('DashboardDrilldownService inactive date rule', () => {
   const amcOf = (client: Types.ObjectId, order: any, payments: any[]) => ({
     _id: new Types.ObjectId(),
     client_id: client,
-    order_id: { _id: new Types.ObjectId(), amc_start_date: new Date('2023-04-01'), ...order },
+    order_id: {
+      _id: new Types.ObjectId(),
+      amc_start_date: new Date('2023-04-01'),
+      ...order,
+    },
     payments,
   });
 
@@ -40,7 +44,10 @@ describe('DashboardDrilldownService inactive date rule', () => {
       { findWithDeleted: jest.fn(() => chain(amcs)) }, // amc
     ] as any[];
     const calc = new (RevenueCalculatorService as any)(...models);
-    return new (DashboardDrilldownService as any)(...models, calc) as DashboardDrilldownService;
+    return new (DashboardDrilldownService as any)(
+      ...models,
+      calc,
+    ) as DashboardDrilldownService;
   };
 
   const total = (rows: any[]) => rows.reduce((s, r) => s + r.amount, 0);
@@ -60,7 +67,10 @@ describe('DashboardDrilldownService inactive date rule', () => {
       [{ _id: clientA, name: 'Acme' }],
     );
 
-    const res = await service.getDrilldown({ card: 'amc-collection', fiscalYear: 2023 });
+    const res = await service.getDrilldown({
+      card: 'amc-collection',
+      fiscalYear: 2023,
+    });
 
     expect(total(res.rows)).toBe(1000);
   });
@@ -80,7 +90,10 @@ describe('DashboardDrilldownService inactive date rule', () => {
       ],
     );
 
-    const res = await service.getDrilldown({ card: 'amc-collection', fiscalYear: 2023 });
+    const res = await service.getDrilldown({
+      card: 'amc-collection',
+      fiscalYear: 2023,
+    });
 
     expect(total(res.rows)).toBe(500 + 300);
   });

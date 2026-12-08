@@ -979,12 +979,14 @@ export class RevenueCalculatorService {
    *    payment placed in the FY (to_be_created rows count: the AMC is running).
    *  - Rows dated on or after the order's / client's inactive date do not count.
    * activeIds only holds ids of the listed clients, so Active can never exceed
-   * Total. The AMCs and client Inactive Dates are returned for the card's other
-   * metrics so they are loaded once.
+   * Total. listedIds is the set of those listed client ids (the card's overdue
+   * counts use it too). The AMCs and client Inactive Dates are returned for the
+   * card's other metrics so they are loaded once.
    */
   async getClientActivity(fiscalYear: number): Promise<{
     clients: any[];
     activeIds: Set<string>;
+    listedIds: Set<string>;
     amcs: any[];
     clientInactiveDates: Map<string, Date>;
   }> {
@@ -1029,9 +1031,9 @@ export class RevenueCalculatorService {
       if (paidInFY) active.add(clientId);
     }
 
-    const listed = new Set(clients.map((c: any) => String(c._id)));
-    const activeIds = new Set([...active].filter((id) => listed.has(id)));
-    return { clients, activeIds, amcs, clientInactiveDates };
+    const listedIds = new Set(clients.map((c: any) => String(c._id)));
+    const activeIds = new Set([...active].filter((id) => listedIds.has(id)));
+    return { clients, activeIds, listedIds, amcs, clientInactiveDates };
   }
 
   /**
@@ -1039,7 +1041,7 @@ export class RevenueCalculatorService {
    */
   async getClientHealthMetrics(fiscalYear: number): Promise<IClientHealthMetrics> {
     const { start, end } = this.getFiscalYearRange(fiscalYear);
-    const { clients, activeIds, amcs, clientInactiveDates } = await this.getClientActivity(fiscalYear);
+    const { clients, activeIds, listedIds, amcs, clientInactiveDates } = await this.getClientActivity(fiscalYear);
 
     const totalClients = clients.length;
     const activeClients = activeIds.size;
@@ -1055,7 +1057,8 @@ export class RevenueCalculatorService {
 
     for (const order of allOrders) {
       const clientId = order.client_id?.toString();
-      if (!clientId) continue;
+      // Only listed clients (non-deleted, non-parent) count, like Total / Active
+      if (!clientId || !listedIds.has(clientId)) continue;
       const since = inactiveSince(order, clientInactiveDates.get(clientId));
 
       for (const term of order.payment_terms || []) {
@@ -1078,7 +1081,7 @@ export class RevenueCalculatorService {
     // AMC overdue payments
     for (const amc of amcs) {
       const clientId = amc.client_id?.toString();
-      if (!clientId) continue;
+      if (!clientId || !listedIds.has(clientId)) continue;
       const since = inactiveSince(amc.order_id, clientInactiveDates.get(clientId));
 
       const allPayments = amc.payments || [];
