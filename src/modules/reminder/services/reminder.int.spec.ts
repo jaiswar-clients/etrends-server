@@ -124,7 +124,7 @@ describe('Reminders (ReminderService)', () => {
     });
   });
 
-  describe('reminder throttle: the same reminder is not sent again until more than 7 days after its last send', () => {
+  describe('reminder throttle: the same reminder is not sent again until 8 whole days after its last send', () => {
     // real clock: reminder rows carry real createdAt / updatedAt values
     const seedWithReminder = async (sentDaysAgo: {
       created: number;
@@ -163,14 +163,14 @@ describe('Reminders (ReminderService)', () => {
       return seeded;
     };
 
-    it('waits more than 7 days from the LAST send, not from the first one', async () => {
+    it('waits 8 whole days from the LAST send, not from the first one', async () => {
       // Past behaviour: the check read createdAt, so after the first week the team was mailed on every run (every 5 hours)
       await seedWithReminder({ created: 30, updated: 2 });
       await h.reminderService.checkAMCPendingPaymentsAndSendReminder();
       expect(mails()).toHaveLength(0);
     });
 
-    it('sends again once more than 7 days have passed since the last send, counts the attempt and records the new send time', async () => {
+    it('sends again once 8 whole days have passed since the last send, counts the attempt and records the new send time', async () => {
       await seedWithReminder({ created: 30, updated: 9 });
       await h.reminderService.checkAMCPendingPaymentsAndSendReminder();
       expect(mails()).toHaveLength(1);
