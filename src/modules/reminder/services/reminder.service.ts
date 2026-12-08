@@ -367,8 +367,12 @@ export class ReminderService {
     });
     if (!existingReminder) return false;
 
+    // Count from the last send: updateReminder bumps updatedAt on every re-send,
+    // while createdAt is only the first one (using it mailed the team on every
+    // run once the first week had passed).
+    const lastSentAt = existingReminder.updatedAt ?? existingReminder.createdAt;
     const daysSinceLastReminder = Math.floor(
-      (new Date().getTime() - new Date(existingReminder.createdAt).getTime()) /
+      (new Date().getTime() - new Date(lastSentAt).getTime()) /
         (1000 * 60 * 60 * 24),
     );
 
