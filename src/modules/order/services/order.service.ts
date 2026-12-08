@@ -59,7 +59,9 @@ import { toAmcStartDate } from '../utils/amc-start-date';
 import {
   inactiveSince,
   isInactiveOn,
+  loadClientInactiveDates,
   orderActiveBeforeFilter,
+  refKey,
 } from '../utils/inactive-rule';
 import { withFileKeys } from '@/utils/file-key';
 
@@ -6807,8 +6809,28 @@ export class OrderService {
         ? [...statusSet, 'pending']
         : [...statusSet];
 
-      // Ids of every existing order, inactive ones included. The AMC query is
-      // limited to these so AMCs of deleted orders stay out.
+      // Client filter. Order.client_id compiles to a Mixed path (no casting) and
+      // orders store it as a string, so match the id in both forms. AMC
+      // client_id is a real ObjectId path and casts either form.
+      let clientIdMatch: { $in: Array<string | Types.ObjectId> } | null = null;
+      if (filters.clientId) {
+        if (!Types.ObjectId.isValid(filters.clientId)) {
+          throw new HttpException('Invalid client id', HttpStatus.BAD_REQUEST);
+        }
+        clientIdMatch = {
+          $in: [filters.clientId, new Types.ObjectId(filters.clientId)],
+        };
+      }
+
+      // Client Inactive Dates, loaded once so they do not depend on what the
+      // order / AMC populate returns (client_id on orders is not a cast ref).
+      const clientInactiveDates = await loadClientInactiveDates(
+        this.clientModel,
+      );
+
+      // Ids of every existing order, inactive ones included; the AMC query is
+      // limited to these so AMCs of deleted orders stay out. Not narrowed by
+      // clientId on purpose: the AMC query matches client_id itself.
       const orderIds = await this.orderModel.find({}).distinct('_id');
 
       // Helper to safely convert any date-like to ISO string
@@ -6849,8 +6871,8 @@ export class OrderService {
       // Build base query for orders. Inactive orders are included: their
       // rows dated before the inactive date stay outstanding (inactive-rule.ts).
       const orderQuery: any = {};
-      if (filters.clientId) {
-        orderQuery.client_id = new Types.ObjectId(filters.clientId);
+      if (clientIdMatch) {
+        orderQuery.client_id = clientIdMatch;
       }
 
       // Fetch orders with populations
@@ -6858,7 +6880,7 @@ export class OrderService {
         .find(orderQuery)
         .sort({ createdAt: -1 })
         .populate([
-          { path: 'client_id', select: 'name inactive_date' },
+          { path: 'client_id', select: 'name' },
           { path: 'products', select: 'short_name' },
         ])
         .lean();
@@ -6884,7 +6906,10 @@ export class OrderService {
           (p: any) => p._id?.toString(),
         ) || [];
         const orderId = order._id.toString();
-        const since = inactiveSince(order, client?.inactive_date);
+        const since = inactiveSince(
+          order,
+          clientInactiveDates.get(refKey(order.client_id)),
+        );
         orderClientMap.set(orderId, {
           clientName,
           clientId: client?._id?.toString(),
@@ -6992,8 +7017,15 @@ export class OrderService {
         )
           continue;
 
+        // The order's client is read off the item's own order, so the date also
+        // applies when the order is not among the fetched ones.
         const existing = orderClientMap.get(orderId);
-        const since = existing ? existing.since : inactiveSince(order);
+        const since = existing
+          ? existing.since
+          : inactiveSince(
+              order,
+              clientInactiveDates.get(refKey(order.client_id)),
+            );
         const clientName = existing?.clientName || 'Unknown';
         const itemProductShortName = (item.product_id as any)?.short_name;
         const productNames = itemProductShortName
@@ -7044,14 +7076,14 @@ export class OrderService {
         payments: { $exists: true, $not: { $size: 0 } },
         order_id: { $in: orderIds },
       };
-      if (filters.clientId) {
-        amcQuery.client_id = new Types.ObjectId(filters.clientId);
+      if (clientIdMatch) {
+        amcQuery.client_id = clientIdMatch;
       }
 
       const amcs = await this.amcModel
         .find(amcQuery)
         .populate([
-          { path: 'client_id', select: 'name inactive_date' },
+          { path: 'client_id', select: 'name' },
           {
             path: 'order_id',
             select: 'products status status_logs cancelled_at',
@@ -7067,7 +7099,10 @@ export class OrderService {
         const clientName = client?.name || 'Unknown';
         const order = amc.order_id as any;
         const orderId = order?._id?.toString();
-        const since = inactiveSince(order, client?.inactive_date);
+        const since = inactiveSince(
+          order,
+          clientInactiveDates.get(refKey(amc.client_id)),
+        );
         const amcProducts = (amc.products as any[])?.map(
           (p: any) => p.short_name,
         ) || [];

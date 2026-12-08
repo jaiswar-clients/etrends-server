@@ -1,4 +1,5 @@
 import { Types } from 'mongoose';
+import { HttpException } from '@nestjs/common';
 import * as ExcelJS from 'exceljs';
 import { OrderService } from './order.service';
 import { AMC_FILTER } from '@/common/types/enums/order.enum';
@@ -54,7 +55,7 @@ describe('OrderService inactive date rule: AMC list', () => {
 
   const list = async (
     amcs: any[],
-    options: { startDate: string; endDate: string },
+    options: { startDate?: string; endDate?: string } = {},
   ) => {
     const orderModel = {
       find: jest.fn(() => ({ distinct: () => Promise.resolve(['o1']) })),
@@ -176,10 +177,13 @@ describe('OrderService inactive date rule: outstanding payments', () => {
     ...extra,
   });
 
-  const run = async (data: {
+  const setup = (data: {
     orders?: any[];
     customizations?: any[];
+    licenses?: any[];
     amcs?: any[];
+    /** clients that have an Inactive Date, as loadClientInactiveDates reads them */
+    clients?: any[];
   }) => {
     const orderModel = {
       find: jest.fn(() => ({
@@ -195,13 +199,23 @@ describe('OrderService inactive date rule: outstanding payments', () => {
       })),
     });
     const amcModel = itemModel(data.amcs ?? []);
+    const clientModel = {
+      find: jest.fn(() => ({
+        lean: () => Promise.resolve(data.clients ?? []),
+      })),
+    };
     const service = build({
       order: orderModel,
       customization: itemModel(data.customizations ?? []),
-      license: itemModel([]),
+      license: itemModel(data.licenses ?? []),
       amc: amcModel,
+      client: clientModel,
     });
-    const res = await service.getPendingPayments(1, 50, {});
+    return { service, orderModel, amcModel };
+  };
+  const run = async (data: Parameters<typeof setup>[0], filters: any = {}) => {
+    const { service } = setup(data);
+    const res = await service.getPendingPayments(1, 50, filters);
     return res.data.data.map((row: any) => [row.type, row.amount]);
   };
 
@@ -222,20 +236,156 @@ describe('OrderService inactive date rule: outstanding payments', () => {
     expect(rows).toEqual([['new_order', 1000]]);
   });
 
+  const clientInactiveFrom = (date: string) => [
+    { _id: acme._id, inactive_date: new Date(date) },
+  ];
+
   it('drops invoices dated on or after the client Inactive Date', async () => {
-    const client = { ...acme, inactive_date: new Date('2023-08-01') };
     const rows = await run({
       orders: [
-        orderOf(client, {
+        orderOf(acme, {
           payment_terms: [
             term('2023-06-10T00:00:00.000Z', 500),
             term('2023-09-10T00:00:00.000Z', 700),
           ],
         }),
       ],
+      clients: clientInactiveFrom('2023-08-01'),
     });
 
     expect(rows).toEqual([['new_order', 500]]);
+  });
+
+  it('finds the client Inactive Date even when client_id is a bare id string (not populated)', async () => {
+    const rows = await run({
+      orders: [
+        orderOf(String(acme._id), {
+          payment_terms: [
+            term('2023-06-10T00:00:00.000Z', 500),
+            term('2023-09-10T00:00:00.000Z', 700),
+          ],
+        }),
+      ],
+      clients: clientInactiveFrom('2023-08-01'),
+    });
+
+    expect(rows).toEqual([['new_order', 500]]);
+  });
+
+  describe('standalone licences of an active order', () => {
+    const activeOrder = {
+      _id: new Types.ObjectId(),
+      client_id: acme._id,
+      products: [],
+      status: 'active',
+    };
+    const licence = {
+      _id: new Types.ObjectId(),
+      order_id: activeOrder,
+      product_id: null,
+      rate: { amount: 100 },
+      total_license: 10, // base 1000
+      payment_terms: [
+        {
+          status: 'invoice',
+          invoice_date: new Date('2023-05-05'),
+          percentage_from_base_cost: 50,
+        },
+        {
+          status: 'invoice',
+          invoice_date: new Date('2023-12-05'),
+          percentage_from_base_cost: 50,
+        },
+      ],
+    };
+
+    it('drops the term dated on or after the client Inactive Date and keeps the earlier one', async () => {
+      const rows = await run({
+        orders: [orderOf(acme, { ...activeOrder })],
+        licenses: [licence],
+        clients: clientInactiveFrom('2023-08-01'),
+      });
+
+      expect(rows).toEqual([['auditor_licence', 500]]);
+    });
+
+    it('applies the client date although the order is not among the fetched orders', async () => {
+      const rows = await run({
+        orders: [],
+        licenses: [licence],
+        clients: clientInactiveFrom('2023-08-01'),
+      });
+
+      expect(rows).toEqual([['auditor_licence', 500]]);
+    });
+
+    it('keeps both terms when the client has no Inactive Date', async () => {
+      const rows = await run({
+        orders: [orderOf(acme, { ...activeOrder })],
+        licenses: [licence],
+      });
+
+      expect(rows).toEqual([
+        ['auditor_licence', 500],
+        ['auditor_licence', 500],
+      ]);
+    });
+  });
+
+  describe('client filter', () => {
+    const id = acme._id.toString();
+    const bothForms = { $in: [id, new Types.ObjectId(id)] };
+
+    it('matches orders and AMCs by the client id in both forms (orders store it as a string)', async () => {
+      const { service, orderModel, amcModel } = setup({});
+
+      await service.getPendingPayments(1, 50, { clientId: id });
+
+      expect(orderModel.find).toHaveBeenCalledWith({ client_id: bothForms });
+      expect(amcModel.find).toHaveBeenCalledWith(
+        expect.objectContaining({ client_id: bothForms }),
+      );
+    });
+
+    it('keeps only the standalone items of that client', async () => {
+      const other = new Types.ObjectId();
+      const itemOf = (clientId: Types.ObjectId | string) => ({
+        _id: new Types.ObjectId(),
+        order_id: {
+          _id: new Types.ObjectId(),
+          client_id: clientId,
+          status: 'active',
+        },
+        product_id: null,
+        cost: 100,
+        payment_status: 'invoice',
+        invoice_date: new Date('2023-05-05'),
+      });
+      const rows = await run(
+        {
+          customizations: [itemOf(acme._id), itemOf(id), itemOf(other)],
+        },
+        { clientId: id },
+      );
+
+      expect(rows).toEqual([
+        ['customization', 100],
+        ['customization', 100],
+      ]);
+    });
+
+    it('rejects an invalid client id with 400 before querying', async () => {
+      const { service, orderModel } = setup({});
+
+      const error: any = await service
+        .getPendingPayments(1, 50, { clientId: 'not-an-id' })
+        .catch((e) => e);
+
+      expect(error).toBeInstanceOf(HttpException);
+      expect(error.getStatus()).toBe(400);
+      expect(error.message).toBe('Invalid client id');
+      expect(orderModel.find).not.toHaveBeenCalled();
+    });
   });
 
   it('applies the rule to AMC payments and to customizations of an inactive order', async () => {
