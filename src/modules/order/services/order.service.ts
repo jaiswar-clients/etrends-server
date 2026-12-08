@@ -2431,10 +2431,15 @@ export class OrderService {
         throw new HttpException('AMC payment not found', HttpStatus.NOT_FOUND);
       }
 
-      amc.payments[paymentIndex] = {
-        ...amc.payments[paymentIndex],
-        ...withFileKeys(body, AMC_PAYMENT_FILE_FIELDS),
-      };
+      // Edit the stored payment in place: it keeps its _id and every field the body
+      // does not mention. (Replacing it with { ...subdocument, ...body } gave the
+      // payment a new _id and dropped the fields that were not sent again.)
+      const patch = Object.fromEntries(
+        Object.entries(withFileKeys(body, AMC_PAYMENT_FILE_FIELDS)).filter(
+          ([, value]) => value !== undefined,
+        ),
+      );
+      Object.assign(amc.payments[paymentIndex], patch);
 
       await amc.save();
 
@@ -4923,10 +4928,14 @@ export class OrderService {
             clientId,
           }),
         );
+        // client.orders / client.amcs are arrays of Mixed (no casting): the ids are
+        // ObjectIds in new rows and strings in old ones, so pull both forms.
+        const idForms = (id: unknown) =>
+          id ? [String(id), new Types.ObjectId(String(id))] : [];
         await this.clientModel.findByIdAndUpdate(clientId, {
           $pull: {
-            orders: orderId,
-            amcs: order.amc_id,
+            orders: { $in: idForms(orderId) },
+            amcs: { $in: idForms(order.amc_id) },
           },
         });
       }
