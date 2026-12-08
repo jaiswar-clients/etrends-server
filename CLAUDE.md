@@ -31,14 +31,14 @@ Inside loops, parse with `new Date(term.invoice_date)` before comparing.
 
 ### Inactive date rule (client rule 2026-12-08)
 
-Data dated BEFORE an inactive date stays visible and counted everywhere (lists, exports, outstanding payments, dashboard); data dated on or after it is excluded. Never drop a whole order, AMC or client with `status === 'inactive'`. The rule lives in `src/modules/order/utils/inactive-rule.ts` and implements decisions D1-D6 of Plan 2 (Inactive Clients):
+Data dated BEFORE an inactive date stays visible and counted everywhere (lists, exports, outstanding payments, dashboard); data dated on or after it is excluded. Never drop a whole order, AMC or client with `status === 'inactive'`. The rule lives in `src/modules/order/utils/inactive-rule.ts`. These are client decisions of 2026-12-08, each implemented as stated and still pending client confirmation (changing one later is a small edit in the function named):
 
-- **D1, inactive date.** Two things set one: the order (the later of its latest `status_logs` entry with `to: 'inactive'` and `cancelled_at`) and the client (`Client.inactive_date`, set on the Client page, covers all its orders). The earlier of the two applies. A legacy order that is `inactive` with no date on record is inactive from the beginning (`INACTIVE_FROM_ALWAYS`), exactly as before: it stays hidden from dated views until a date is entered.
-- **D2, inactive client.** `ClientService.getInactiveClientIds`: its `inactive_date` is today or earlier, or it has orders and every one is inactive today. A client without orders, with a status-less order, or whose orders go inactive only from a future date is active. The Clients list filter and the Active / Inactive chips (`getClientStats`) both use it.
-- **D3, Purchases.** A financial year matches an order purchased in it, a sub-item or payment term invoiced in it, or an AMC with a payment period overlapping it. An order that went inactive before the FY starts is hidden for that FY (`orderActiveBeforeFilter` in `buildOrderFilterQuery`) and shown for earlier FYs and All Years; `include_cancelled=true` shows everything. The Purchases export uses the same filter.
-- **D4, Clients page.** The FY filter runs inside the query (`ClientService.getClientIdsInFY`: an order purchased, a payment term invoiced or an AMC payment period overlapping the FY, before any inactive date), so paging, totals, the export and the stats agree.
-- **D5, Client Health.** `RevenueCalculatorService.getClientActivity` is the single definition behind the card and its drill-down: non-deleted, non-parent clients; active = an order payment term invoiced in the FY or a non-proforma AMC payment placed in the FY, before any inactive date.
-- **D6, Delete Client.** Refused with a 400 while the client still has orders (it used to hard-delete the orders, invoices and AMCs). Mark the orders inactive or set `Client.inactive_date` instead.
+- **Inactive date.** Two things set one: the order (the later of its latest `status_logs` entry with `to: 'inactive'` and `cancelled_at`) and the client (`Client.inactive_date`, set on the Client page, covers all its orders). The earlier of the two applies. A legacy order that is `inactive` with no date on record is inactive from the beginning (`INACTIVE_FROM_ALWAYS`), exactly as before: it stays hidden from dated views until a date is entered.
+- **Inactive client.** `ClientService.getInactiveClientIds`: its `inactive_date` is today or earlier, or it has orders and every one is inactive today. A client without orders, with a status-less order, or whose orders go inactive only from a future date is active. The Clients list filter and the Active / Inactive chips (`getClientStats`) both use it.
+- **Purchases.** A financial year matches an order purchased in it, a sub-item or payment term invoiced in it, or an AMC with a payment period overlapping it. An order that went inactive before the FY starts is hidden for that FY (`orderActiveBeforeFilter` in `buildOrderFilterQuery`) and shown for earlier FYs and All Years; `include_cancelled=true` shows everything. The Purchases export uses the same filter.
+- **Clients page.** The FY filter runs inside the query (`ClientService.getClientIdsInFY`), so paging, totals, the export and the stats agree. It counts the same activity as the Purchases filter: an order purchased in the FY, a payment term invoiced in it, a standalone licence / customization / additional service dated in it (its invoice date, a payment term's invoice date or its purchase date; the client is resolved through `order_id` -> `order.client_id`) or an AMC payment period overlapping it, all before any inactive date.
+- **Client Health.** `RevenueCalculatorService.getClientActivity` is the single definition behind the card and its drill-down: non-deleted, non-parent clients; active = an order payment term invoiced in the FY or a non-proforma AMC payment placed in the FY, before any inactive date.
+- **Delete Client.** Refused with a 400 while the client still has orders (it used to hard-delete the orders, invoices and AMCs). Delete those orders first, or set `Client.inactive_date` / mark the orders inactive to keep their history.
 
 Usage (compute `since` once per order / AMC, then test each row by the date it is placed by):
 
@@ -55,9 +55,9 @@ Sites that use it: `RevenueCalculatorService` (`calculateAMCRevenue`, `getExpect
 ### Data Model Notes
 
 - **Order statuses**: `active`, `inactive`. 19 inactive orders exist as of 2026-05-15.
-- **Client deleted**: Only 1 soft-deleted client (`"Etrends Test"`). A client that still has orders cannot be deleted (400); mark its orders inactive or set `Client.inactive_date` instead.
+- **Client deleted**: Only 1 soft-deleted client (`"Etrends Test"`). A client that still has orders cannot be deleted (400); delete those orders first, or set `Client.inactive_date` / mark the orders inactive to keep their history.
 - **Inactive client**: `ClientService.getInactiveClientIds` — its `inactive_date` is today or earlier, or it has orders and all are inactive today. A client without orders, or with a status-less order, is active.
-- **Financial-year clients**: `ClientService.getClientIdsInFY` — an order purchased, a payment term invoiced or an AMC payment period overlapping the FY.
+- **Financial-year clients**: `ClientService.getClientIdsInFY` — the same activity as the Purchases FY filter: an order purchased, a payment term invoiced, a standalone licence / customization / additional service dated, or an AMC payment period overlapping the FY.
 - **Collections**: `orders` (not `productorders` — Mongoose pluralizes to `orders`).
 - **FY**: April 1 to March 31.
 
@@ -88,7 +88,7 @@ products: Types.ObjectId[];
 
 This was the root cause of `product_names: [null]` in pending-payments: `.populate('products')` returned raw string ids, then `p.short_name` on a string returned `undefined`, serializing to `[null]`.
 
-Affected props in `product-order.schema.ts` (all fixed 2026-07-08): `products`, `licenses`, `customizations`, `additional_services`. Single-ref props (`client_id`, `amc_id`) used `Types.ObjectId` and worked because `@nestjs/mongoose` treats them differently (no nested array unwrap).
+Affected props in `product-order.schema.ts` (all fixed 2026-07-08): `products`, `licenses`, `customizations`, `additional_services`. Single-ref props (`client_id`, `amc_id`) are declared with `Types.ObjectId` too: `.populate()` on them works when the model is given explicitly (`populate({ path, model })`), but `Order.client_id` is a `Mixed` path that Mongoose does not cast, so a filter on it must match both the string and the ObjectId form (see the `Order.client_id` note under the inactive date rule).
 
 Note: DB stores these refs as STRINGS, not ObjectIds (all 157 product refs are strings). Mongoose casts strings to ObjectId for populate automatically once the caster is correct — no data migration needed.
 
