@@ -75,7 +75,7 @@ export const seedRevenueWorld = async (h: Harness) => {
   });
   const o2 = await fx.order(beta, {
     products,
-    base_cost: 500_000,
+    base_cost: 535_000, // = the sum of its three terms (250,000 + 250,000 + 35,000)
     amc_rate: { percentage: 30, amount: 150_000 },
     purchased_date: ist('2026-07-05'),
     amc_start_date: ist('2026-05-01'),
