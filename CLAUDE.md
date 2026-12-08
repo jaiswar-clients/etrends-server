@@ -27,6 +27,8 @@ Inside loops, parse with `new Date(term.invoice_date)` before comparing.
 
 ### AMC Revenue
 
+**Period placement** — always via `RevenueCalculatorService.amcRowDate(payment)`, never `payment.from_date` directly: an AMC payment is placed by its period start (`from_date`), EXCEPT an `invoice` / `paid` payment whose `invoice_date` falls in a LATER FY than `from_date` — that is revenue of the invoice FY, placed by `invoice_date` (client rule 2026-12-08: AMC Mar 2026 = FY25-26, invoiced Apr 2026 → FY26-27 revenue). Same-FY late invoicing, advance invoicing and proforma / to_be_created payments keep `from_date`. Used by every Revenue Dashboard AMC site + drill-down (basis label "Invoice date (AMC invoiced in a later FY)"). Legacy `report.service.ts` endpoints (old Reports page, not mounted in the UI) still group by `order.amc_start_date` and were not changed.
+
 AMC revenue calculation MUST exclude AMCs linked to orders with `status === 'inactive'`. The inactive order check is:
 
 ```typescript

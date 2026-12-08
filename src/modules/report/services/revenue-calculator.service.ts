@@ -35,6 +35,10 @@ const toValidDate = (v: unknown): Date | null => {
   const d = new Date(v as any);
   return isNaN(d.getTime()) ? null : d;
 };
+
+/** Start year of the Indian financial year (Apr–Mar) holding a date; local time, like getFiscalYearRange. */
+const fiscalYearOf = (d: Date): number =>
+  d.getMonth() >= 3 ? d.getFullYear() : d.getFullYear() - 1;
 import {
   IRevenueDashboardResponse,
   IMonthlyRevenueBreakdown,
@@ -115,6 +119,35 @@ export class RevenueCalculatorService {
     if (status !== PAYMENT_STATUS_ENUM.TO_BE_CREATED && status !== PAYMENT_STATUS_ENUM.PROFORMA) return null;
     const purchase = toValidDate(purchaseDate);
     return purchase ? { date: purchase, basis: 'purchase' } : null;
+  }
+
+  /**
+   * Date that places an AMC payment in a period: its AMC period start
+   * (from_date). Exception: an invoice / paid payment whose invoice_date falls
+   * in a LATER financial year than its period (e.g. AMC Mar 2026 = FY25-26,
+   * invoiced Apr 2026 = FY26-27) is revenue of the invoice FY, placed by its
+   * invoice_date. Invoicing later in the same FY, invoicing in advance and
+   * proforma / to_be_created payments keep from_date.
+   */
+  amcRowDate(payment: {
+    status?: string;
+    from_date?: unknown;
+    invoice_date?: unknown;
+  }): { date: Date; basis: 'period' | 'invoice' } | null {
+    const from = toValidDate(payment?.from_date);
+    if (!from) return null;
+    const status = payment.status
+      ? normalizePaymentStatus(payment.status)
+      : undefined;
+    if (
+      status === PAYMENT_STATUS_ENUM.INVOICE ||
+      status === PAYMENT_STATUS_ENUM.PAID
+    ) {
+      const invoice = toValidDate(payment.invoice_date);
+      if (invoice && fiscalYearOf(invoice) > fiscalYearOf(from))
+        return { date: invoice, basis: 'invoice' };
+    }
+    return { date: from, basis: 'period' };
   }
 
   /**
@@ -451,13 +484,12 @@ export class RevenueCalculatorService {
         // Only include paid or invoice payments in revenue
         if (payment.status !== PAYMENT_STATUS_ENUM.PAID && payment.status !== PAYMENT_STATUS_ENUM.INVOICE) continue;
 
-        const paymentFromDate = new Date(payment.from_date);
-
-        // Check if payment falls within date range
-        if (paymentFromDate < startDate || paymentFromDate > endDate) continue;
+        // AMC period start, or invoice date when invoiced in a later FY
+        const placed = this.amcRowDate(payment);
+        if (!placed || placed.date < startDate || placed.date > endDate) continue;
 
         const revenue = payment.amc_rate_amount || 0;
-        const period = this.getPeriodLabel(paymentFromDate, filter);
+        const period = this.getPeriodLabel(placed.date, filter);
         revenueByPeriod.set(period, (revenueByPeriod.get(period) || 0) + revenue);
       }
     }
@@ -597,7 +629,8 @@ export class RevenueCalculatorService {
    *
    * Every payment row is bucketed once (new sales by invoice_date, falling back
    * to the purchase / PO date for to_be_created / proforma rows without one;
-   * AMC by payment from_date) and counted cumulatively by status:
+   * AMC by amcRowDate: payment from_date, or invoice_date when invoiced in a
+   * later FY) and counted cumulatively by status:
    *   expected  = to_be_created + proforma + invoice + paid (everything scheduled)
    *   invoiced  = invoice + paid
    *   collected = paid
@@ -681,13 +714,12 @@ export class RevenueCalculatorService {
 
         // Include all payments (first payment is now paid AMC, not free period)
         for (const payment of amc.payments || []) {
-          if (!payment.from_date) continue;
-          const paymentFromDate = new Date(payment.from_date);
-          if (paymentFromDate < start || paymentFromDate > end) continue;
+          const placed = this.amcRowDate(payment);
+          if (!placed || placed.date < start || placed.date > end) continue;
           this.tallyCollection(
             amcByPeriod,
             amcTotals,
-            this.getPeriodLabel(paymentFromDate, filter),
+            this.getPeriodLabel(placed.date, filter),
             payment.amc_rate_amount || 0,
             payment.status,
           );
@@ -894,10 +926,9 @@ export class RevenueCalculatorService {
         // Only include paid or invoice payments in revenue
         if (payment.status !== PAYMENT_STATUS_ENUM.PAID && payment.status !== PAYMENT_STATUS_ENUM.INVOICE) continue;
 
-        const paymentFromDate = new Date(payment.from_date);
-
-        // Check if payment falls within date range (range eligibility check)
-        if (paymentFromDate >= start && paymentFromDate <= end) {
+        // AMC period start, or invoice date when invoiced in a later FY
+        const placed = this.amcRowDate(payment);
+        if (placed && placed.date >= start && placed.date <= end) {
           const revenue = payment.amc_rate_amount || 0;
           amcTotal += revenue;
 
@@ -909,7 +940,7 @@ export class RevenueCalculatorService {
             productName: 'AMC',
             amount: revenue,
             status: payment.status || 'unknown',
-            date: payment.from_date,
+            date: placed.date,
           });
         }
       }
@@ -964,8 +995,8 @@ export class RevenueCalculatorService {
       const allPayments = amc.payments || [];
       for (const payment of allPayments) {
         if (payment.status === 'proforma') continue;
-        const paymentDate = new Date(payment.from_date);
-        if (paymentDate >= start && paymentDate <= end) {
+        const placed = this.amcRowDate(payment);
+        if (placed && placed.date >= start && placed.date <= end) {
           clientIdsWithAMCPayments.add(amc.client_id?.toString());
         }
       }
@@ -1176,8 +1207,8 @@ export class RevenueCalculatorService {
         // Only include paid or invoice payments in revenue
         if (payment.status !== PAYMENT_STATUS_ENUM.PAID && payment.status !== PAYMENT_STATUS_ENUM.INVOICE) continue;
 
-        const paymentFromDate = new Date(payment.from_date);
-        if (paymentFromDate >= start && paymentFromDate <= end) {
+        const placed = this.amcRowDate(payment);
+        if (placed && placed.date >= start && placed.date <= end) {
           const revenue = payment.amc_rate_amount || 0;
           const existing = currentFYRevenue.get(clientId) || { newSales: 0, amc: 0, orderCount: 0 };
           existing.amc += revenue;
@@ -1252,8 +1283,8 @@ export class RevenueCalculatorService {
         // Only include paid or invoice payments in revenue
         if (payment.status !== PAYMENT_STATUS_ENUM.PAID && payment.status !== PAYMENT_STATUS_ENUM.INVOICE) continue;
 
-        const paymentFromDate = new Date(payment.from_date);
-        if (paymentFromDate >= prevStart && paymentFromDate <= prevEnd) {
+        const placed = this.amcRowDate(payment);
+        if (placed && placed.date >= prevStart && placed.date <= prevEnd) {
           const revenue = payment.amc_rate_amount || 0;
           prevFYRevenue.set(clientId, (prevFYRevenue.get(clientId) || 0) + revenue);
         }
@@ -1479,8 +1510,8 @@ export class RevenueCalculatorService {
         // Only include paid or invoice payments in revenue
         if (payment.status !== PAYMENT_STATUS_ENUM.PAID && payment.status !== PAYMENT_STATUS_ENUM.INVOICE) continue;
 
-        const paymentDate = new Date(payment.from_date);
-        if (paymentDate >= start && paymentDate <= end) {
+        const placed = this.amcRowDate(payment);
+        if (placed && placed.date >= start && placed.date <= end) {
           const revenue = payment.amc_rate_amount || 0;
           clientRevenue.set(clientId, (clientRevenue.get(clientId) || 0) + revenue);
         }
@@ -1573,8 +1604,8 @@ export class RevenueCalculatorService {
    * Mirrors the rules used by calculateNewSalesRevenue + calculateAMCRevenue so the
    * grand totals on this sheet reconcile with the Revenue Dashboard KPIs:
    *   - New sales: skip proforma; accept payment_terms with status 'paid' or 'invoice'.
-   *   - AMC: skip proforma; payments are eligible when payment.from_date falls inside
-   *     the FY range.
+   *   - AMC: skip proforma; payments are eligible when amcRowDate (payment.from_date,
+   *     or invoice_date when invoiced in a later FY) falls inside the FY range.
    * Only clients with non-zero revenue in the selected FY are returned.
    */
   async getClientWiseRevenueBreakdown(
@@ -1663,8 +1694,8 @@ export class RevenueCalculatorService {
         for (const payment of amc.payments || []) {
           // Only include paid or invoice payments in revenue
           if (payment.status !== PAYMENT_STATUS_ENUM.PAID && payment.status !== PAYMENT_STATUS_ENUM.INVOICE) continue;
-          const paymentFromDate = new Date(payment.from_date);
-          if (paymentFromDate < start || paymentFromDate > end) continue;
+          const placed = this.amcRowDate(payment);
+          if (!placed || placed.date < start || placed.date > end) continue;
 
           const revenue = payment.amc_rate_amount || 0;
           const existing = perClient.get(clientId) || { newSales: 0, amc: 0 };

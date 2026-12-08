@@ -407,6 +407,58 @@ describe('DashboardDrilldownService', () => {
     );
   });
 
+  it('places an AMC invoiced in a later FY in the invoice FY, labelled by its basis', async () => {
+    const lateAmc = {
+      _id: new Types.ObjectId(),
+      client_id: clientB,
+      order_id: {
+        _id: new Types.ObjectId(),
+        amc_start_date: new Date(2023, 2, 1),
+        status: 'active',
+      },
+      payments: [
+        {
+          // AMC Mar 2024 (FY23-24) invoiced Apr 2024 (FY24-25)
+          from_date: new Date(2024, 2, 1),
+          to_date: new Date(2025, 1, 28),
+          invoice_date: new Date(2024, 3, 7),
+          invoice_number: 'AMC-9',
+          amc_rate_amount: 5000,
+          status: 'paid',
+        },
+      ],
+    };
+    const svc = new (DashboardDrilldownService as any)(
+      ...[
+        (service as any).orderModel,
+        (service as any).licenseModel,
+        (service as any).customizationModel,
+        (service as any).additionalServiceModel,
+        (service as any).productModel,
+        (service as any).clientModel,
+        { findWithDeleted: jest.fn(() => chain([lateAmc])) },
+      ],
+      (service as any).revenueCalculatorService,
+    );
+    const amcRows = async (fiscalYear: number) =>
+      (
+        await svc.getDrilldown({
+          card: 'total-revenue',
+          fiscalYear,
+          filter: 'monthly',
+        })
+      ).rows.filter((r: any) => r.category === 'AMC');
+
+    expect(await amcRows(2023)).toEqual([]);
+    const [row] = await amcRows(2024);
+    expect(row).toMatchObject({
+      amount: 5000,
+      period: 'Apr FY24-25',
+      dateBasis: 'Invoice date (AMC invoiced in a later FY)',
+      invoiceNumber: 'AMC-9',
+    });
+  });
+
   it('rejects unknown cards', async () => {
     await expect(
       service.getDrilldown({ card: 'nope' as any, fiscalYear: 2023 }),

@@ -109,6 +109,7 @@ const BASIS_LABEL = {
   invoice: 'Invoice date',
   purchase: 'PO date (not invoiced)',
   amc: 'AMC period start',
+  amcInvoice: 'Invoice date (AMC invoiced in a later FY)',
 } as const;
 
 /** Subtotal order in Excel dumps. */
@@ -607,9 +608,15 @@ export class DashboardDrilldownService {
         if (order?.status === 'inactive') continue;
         for (const p of amc.payments || []) {
           const from = toDate(p.from_date);
-          if (!from || from < start || from > end) continue;
+          // AMC period start, or invoice date when invoiced in a later FY
+          const placed = calc.amcRowDate(p);
+          if (!from || !placed || placed.date < start || placed.date > end)
+            continue;
           push({
-            dateBasis: BASIS_LABEL.amc,
+            dateBasis:
+              placed.basis === 'invoice'
+                ? BASIS_LABEL.amcInvoice
+                : BASIS_LABEL.amc,
             stream: 'amc',
             type: 'AMC',
             // AMC detail page is keyed by the linked order id
@@ -632,7 +639,7 @@ export class DashboardDrilldownService {
             invoiceNumber: p.invoice_number || '',
             invoiceDate: toDate(p.invoice_date),
             receivedDate: toDate(p.received_date),
-            date: from,
+            date: placed.date,
             inRevenueDashboard: !!order?.amc_start_date,
           });
         }
@@ -684,8 +691,8 @@ export class DashboardDrilldownService {
       if (amc.order_id?.status === 'inactive') continue;
       const inFY = (amc.payments || []).some((p: any) => {
         if (p.status === PAYMENT_STATUS_ENUM.PROFORMA) return false;
-        const from = toDate(p.from_date);
-        return !!from && from >= start && from <= end;
+        const placed = this.revenueCalculatorService.amcRowDate(p);
+        return !!placed && placed.date >= start && placed.date <= end;
       });
       if (inFY) active.add(String(amc.client_id));
     }
