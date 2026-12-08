@@ -22,6 +22,12 @@ import {
 } from '@/common/types/enums/order.enum';
 import { RevenueCalculatorService } from './revenue-calculator.service';
 import {
+  clientInactiveDatesOf,
+  inactiveSince,
+  isInactiveOn,
+  refKey,
+} from '@/modules/order/utils/inactive-rule';
+import {
   customizationBaseAmount,
   effectivePaymentTerms,
   licenseBaseAmount,
@@ -403,12 +409,13 @@ export class DashboardDrilldownService {
     const includeAMC = calc.shouldIncludeStream('amc', query.orderTypes);
 
     const [clients, products] = await Promise.all([
-      this.clientModel.find({}).select('name industry').lean(),
+      this.clientModel.find({}).select('name industry inactive_date').lean(),
       this.productModel.find({}).select('name short_name').lean(),
     ]);
     const clientName = new Map(
       clients.map((c: any) => [String(c._id), c.name as string]),
     );
+    const clientInactiveDates = clientInactiveDatesOf(clients as any[]);
     const productName = new Map(
       products.map((p: any) => [
         String(p._id),
@@ -605,13 +612,18 @@ export class DashboardDrilldownService {
         .lean();
       for (const amc of amcs as any[]) {
         const order = amc.order_id as any;
-        if (order?.status === 'inactive') continue;
+        // Payments dated on or after the order's / client's inactive date are hidden
+        const since = inactiveSince(
+          order,
+          clientInactiveDates.get(refKey(amc.client_id ?? order?.client_id)),
+        );
         for (const p of amc.payments || []) {
           const from = toDate(p.from_date);
           // AMC period start, or invoice date when invoiced in a later FY
           const placed = calc.amcRowDate(p);
           if (!from || !placed || placed.date < start || placed.date > end)
             continue;
+          if (isInactiveOn(since, placed.date)) continue;
           push({
             dateBasis:
               placed.basis === 'invoice'
