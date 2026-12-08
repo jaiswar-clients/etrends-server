@@ -56,6 +56,10 @@ import {
 import { isSameDay } from 'date-fns';
 import * as ExcelJS from 'exceljs';
 import { toAmcStartDate } from '../utils/amc-start-date';
+import { withFileKeys } from '@/utils/file-key';
+
+/** AMC payment fields that hold an uploaded file. */
+const AMC_PAYMENT_FILE_FIELDS = ['invoice_document', 'purchase_order_document'];
 
 // Define filter options structure
 interface OrderFilterOptions {
@@ -2360,7 +2364,7 @@ export class OrderService {
 
       amc.payments[paymentIndex] = {
         ...amc.payments[paymentIndex],
-        ...body,
+        ...withFileKeys(body, AMC_PAYMENT_FILE_FIELDS),
       };
 
       await amc.save();
@@ -4604,7 +4608,9 @@ export class OrderService {
         }),
       );
 
-      amc.payments = payments;
+      amc.payments = payments.map((payment) =>
+        withFileKeys(payment, AMC_PAYMENT_FILE_FIELDS),
+      ) as any;
       await amc.save();
 
       this.loggerService.log(
