@@ -104,6 +104,44 @@ describe('OrderService inactive date rule: AMC list', () => {
     expect(res.data.total_amount.total).toBe(1000);
   });
 
+  it('returns only the payments the totals counted, so last_payment is never a later one', async () => {
+    const res = await list([amcDoc(acme, inactiveOrder, payments)], {
+      startDate: '2023-04-01',
+      endDate: '2024-03-31',
+    });
+
+    const row = res.data.data[0];
+    expect(row.payments.map((p: any) => p.amc_rate_amount)).toEqual([1000]);
+    expect(row.last_payment.amc_rate_amount).toBe(1000);
+  });
+
+  it('trims the returned payments at the client Inactive Date too', async () => {
+    const client = { ...acme, inactive_date: new Date('2023-08-01') };
+    const res = await list(
+      [
+        amcDoc(
+          client,
+          { _id: new Types.ObjectId(), status: 'active' },
+          payments,
+        ),
+      ],
+      { startDate: '2023-04-01', endDate: '2024-03-31' },
+    );
+
+    const row = res.data.data[0];
+    expect(row.payments.map((p: any) => p.amc_rate_amount)).toEqual([1000]);
+    expect(row.last_payment.amc_rate_amount).toBe(1000);
+  });
+
+  it('leaves the payments of an order that is not inactive untouched', async () => {
+    const res = await list(
+      [amcDoc(acme, { _id: new Types.ObjectId(), status: 'active' }, payments)],
+      { startDate: '2023-04-01', endDate: '2024-03-31' },
+    );
+
+    expect(res.data.data[0].payments).toHaveLength(2);
+  });
+
   it('queries every existing order, not only those with status active', async () => {
     const orderModel = {
       find: jest.fn(() => ({ distinct: () => Promise.resolve([]) })),
@@ -128,6 +166,7 @@ describe('OrderService inactive date rule: AMC export', () => {
       _id: new Types.ObjectId(),
       status: 'inactive',
       cancelled_at: new Date('2023-09-15'),
+      purchased_date: new Date('2022-04-01'),
     };
     const doc = amcDoc(acme, inactiveOrder, [
       payment('2023-05-01', 'paid', 1000),
@@ -136,10 +175,9 @@ describe('OrderService inactive date rule: AMC export', () => {
     const orderModel = {
       find: jest.fn(() => ({ distinct: () => Promise.resolve(['o1']) })),
     };
+    const populate = jest.fn(() => Promise.resolve([doc]));
     const amcModel = {
-      find: jest.fn(() => ({
-        sort: () => ({ populate: () => Promise.resolve([doc]) }),
-      })),
+      find: jest.fn(() => ({ sort: () => ({ populate }) })),
     };
     const service = build({ order: orderModel, amc: amcModel });
 
@@ -155,6 +193,14 @@ describe('OrderService inactive date rule: AMC export', () => {
     const dataRows = rows.filter((values) => values[1] === 'Acme');
     expect(dataRows).toHaveLength(1);
     expect(dataRows[0]).toContain(1000);
+    // Purchase Date column (3rd) is filled from the order's purchased_date
+    expect(dataRows[0][3]).toEqual(new Date('2022-04-01'));
+    // ...which the populate has to select (the schema field is purchased_date)
+    const orderPopulate = (populate.mock.calls[0] as any[])[0].find(
+      (p: any) => p.path === 'order_id',
+    );
+    expect(orderPopulate.select.split(' ')).toContain('purchased_date');
+    expect(orderPopulate.select.split(' ')).not.toContain('purchase_date');
   });
 });
 

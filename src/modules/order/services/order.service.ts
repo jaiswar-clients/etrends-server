@@ -3373,6 +3373,10 @@ export class OrderService {
         try {
           const amcObj = amc.toObject();
 
+          // The same payments the totals above counted: none dated on or after
+          // the order's / client's inactive date (so last_payment is one too)
+          amcObj.payments = this.amcPaymentsBeforeInactive(amcObj);
+
           amcObj.payments.forEach((payment) => {
             if (payment.purchase_order_document) {
               payment.purchase_order_document = this.storageService.get(
@@ -5241,7 +5245,7 @@ export class OrderService {
             path: 'order_id',
             model: Order.name,
             select:
-              'purchase_date amc_start_date status status_logs cancelled_at',
+              'purchased_date amc_start_date status status_logs cancelled_at',
           },
           {
             path: 'products',
@@ -5443,7 +5447,7 @@ export class OrderService {
           (amc.products as any[])
             ?.map((p) => p.short_name || p.name)
             .join(', ') || 'Unknown Product';
-        const purchaseDate = (amc.order_id as any)?.purchase_date;
+        const purchaseDate = (amc.order_id as any)?.purchased_date;
         const amcStartDateValue = (amc.order_id as any)?.amc_start_date;
 
         // Iterate through each payment of this AMC dated before its inactive date
