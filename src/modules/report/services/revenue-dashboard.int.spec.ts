@@ -1,5 +1,5 @@
 import { useHarness } from '@test/support/harness';
-import { ist, istIso } from '@test/support/dates';
+import { ist } from '@test/support/dates';
 import {
   REVENUE_WORLD,
   RevenueWorld,
@@ -30,14 +30,15 @@ describe('Revenue Dashboard numbers (RevenueCalculatorService)', () => {
     });
   const row = (rows: any[], period: string) =>
     rows.find((r) => r.period === period);
+  const fyRange = () => h.revenue.getFiscalYearRange(REVENUE_WORLD.fiscalYear);
 
   it('FY26-27: totals and the month-by-month split of new sales and AMC', async () => {
     const { summary, monthlyBreakdown } = await dashboard();
 
     expect(summary).toEqual({
-      totalNewSalesRevenue: 1_380_000,
-      totalAMCRevenue: 580_000,
-      grandTotalRevenue: 1_960_000,
+      totalNewSalesRevenue: REVENUE_WORLD.revenue.newSales,
+      totalAMCRevenue: REVENUE_WORLD.revenue.amc,
+      grandTotalRevenue: REVENUE_WORLD.revenue.total,
     });
     expect(
       monthlyBreakdown.map((m: any) => [
@@ -59,11 +60,19 @@ describe('Revenue Dashboard numbers (RevenueCalculatorService)', () => {
 
     // the order-type filter keeps one stream
     expect(
-      (await dashboard(2026, { orderTypes: 'new' })).summary,
-    ).toMatchObject({ totalNewSalesRevenue: 1_380_000, totalAMCRevenue: 0 });
+      (await dashboard(REVENUE_WORLD.fiscalYear, { orderTypes: 'new' }))
+        .summary,
+    ).toMatchObject({
+      totalNewSalesRevenue: REVENUE_WORLD.revenue.newSales,
+      totalAMCRevenue: 0,
+    });
     expect(
-      (await dashboard(2026, { orderTypes: 'amc' })).summary,
-    ).toMatchObject({ totalNewSalesRevenue: 0, totalAMCRevenue: 580_000 });
+      (await dashboard(REVENUE_WORLD.fiscalYear, { orderTypes: 'amc' }))
+        .summary,
+    ).toMatchObject({
+      totalNewSalesRevenue: 0,
+      totalAMCRevenue: REVENUE_WORLD.revenue.amc,
+    });
   });
 
   it('new sales are placed by invoice date only: a PO date, a proforma or a paid term without an invoice date earns nothing', async () => {
@@ -72,27 +81,40 @@ describe('Revenue Dashboard numbers (RevenueCalculatorService)', () => {
     const { monthlyBreakdown } = await dashboard();
     // O1 was bought on 10 Apr but only 300,000 + 100,000 (O3) is invoiced in April; the 300,000 proforma is not revenue
     expect(row(monthlyBreakdown, 'Apr FY26-27').newSalesRevenue).toBe(400_000);
-    // O2 (PO 5 Jul): the undated 250,000 term is not revenue, the paid one is
+    // O2 (PO 5 Jul): the undated 250,000 term is not revenue, the paid one is; neither is its undated PAID 35,000.
+    // O2 is fetched by the revenue query (it has a dated term), so only the per-term "no invoice date" guard
+    // keeps that term out: without it the 35,000 lands in a period labelled "undefined FYNaN-NaN".
     expect(row(monthlyBreakdown, 'Jul FY26-27').newSalesRevenue).toBe(250_000);
     // O4: paid but never invoiced; no month may pick up its 50,000 (PO date 15 Sep)
     expect(row(monthlyBreakdown, 'Sep FY26-27').newSalesRevenue).toBe(80_000);
+    // every revenue lands in a real month
+    expect(
+      monthlyBreakdown
+        .map((m: any) => m.period)
+        .filter((p: string) => !/^[A-Z][a-z]{2} FY\d{2}-\d{2}$/.test(p)),
+    ).toEqual([]);
   });
 
   it('financial years run from India midnight: 1 Apr 2026 and 31 Mar 2027 are FY26-27, 1 Apr 2027 is FY27-28', async () => {
-    // O3's terms as stored: ISO strings of India midnight, e.g. 1 Apr 2026 = '2026-03-31T18:30:00.000Z'
-    const stored = await h.fx.raw(h.models.order, w.o3._id);
-    expect(stored.payment_terms.map((t: any) => t.invoice_date)).toEqual([
-      istIso('2026-04-01'),
-      istIso('2027-03-31'),
-      istIso('2027-04-01'),
-    ]);
-
-    const fy26 = await dashboard(2026);
+    // O3 is invoiced on 1 Apr 2026 (first minute of FY26-27), 31 Mar 2027 (last day) and 1 Apr 2027 (first minute of FY27-28)
+    const fy26 = await dashboard();
+    // the whole FY26-27 summary: the 55,000 term and A3's 40,000 period of 1 Apr 2027 are not in it
+    expect(fy26.summary).toEqual({
+      totalNewSalesRevenue: REVENUE_WORLD.revenue.newSales,
+      totalAMCRevenue: REVENUE_WORLD.revenue.amc,
+      grandTotalRevenue: REVENUE_WORLD.revenue.total,
+    });
+    expect(
+      fy26.monthlyBreakdown.filter((m: any) => m.period.includes('FY27-28')),
+    ).toEqual([]);
+    expect(row(fy26.monthlyBreakdown, 'Apr FY26-27').newSalesRevenue).toBe(
+      400_000, // includes O3's 100,000 of 1 Apr 2026
+    );
     expect(row(fy26.monthlyBreakdown, 'Mar FY26-27').newSalesRevenue).toBe(
       70_000,
     );
 
-    const fy27 = await dashboard(2027);
+    const fy27 = await dashboard(REVENUE_WORLD.fiscalYear + 1);
     expect(fy27.summary).toEqual({
       totalNewSalesRevenue: 55_000, // O3 term invoiced 1 Apr 2027
       totalAMCRevenue: 40_000, // A3 period starting 1 Apr 2027 (advance invoice keeps its period start)
@@ -102,13 +124,13 @@ describe('Revenue Dashboard numbers (RevenueCalculatorService)', () => {
 
   it('an AMC period is revenue of exactly one financial year: the late-invoice rule moves it from FY25-26 to FY26-27', async () => {
     // A3's 1 Mar - 1 Jun 2026 period starts in FY25-26 but is invoiced on 20 Apr 2026 (client rule 2026-12-08)
-    const fy25 = await dashboard(2025);
+    const fy25 = await dashboard(REVENUE_WORLD.fiscalYear - 1);
     expect(fy25.summary).toEqual({
       totalNewSalesRevenue: 1_000_000, // Gamma 600,000 (5 Mar 2026) + Delta 400,000 (5 Oct 2025)
       totalAMCRevenue: 250_000, // A1 200,000 + A4 50,000, and NOT A3's 120,000
       grandTotalRevenue: 1_250_000,
     });
-    const fy26 = await dashboard(2026);
+    const fy26 = await dashboard();
     expect(row(fy26.monthlyBreakdown, 'Apr FY26-27').amcRevenue).toBe(
       200_000 + 120_000 + 50_000,
     );
@@ -116,16 +138,72 @@ describe('Revenue Dashboard numbers (RevenueCalculatorService)', () => {
 
   it('AMC revenue is placed by the period start and stops at the inactive date of the order', async () => {
     // A4: order inactive since 15 Aug 2026: the Apr-Oct 2026 period (starts before) counts, Oct 2026-Apr 2027 does not
-    const amc = await h.revenue.calculateAMCRevenue(
-      ist('2026-04-01'),
-      new Date(2027, 2, 31, 23, 59, 59),
-      'monthly',
-    );
+    const { start, end } = fyRange();
+    const amc = await h.revenue.calculateAMCRevenue(start, end, 'monthly');
     expect(amc.get('Oct FY26-27')).toBeUndefined();
     expect(amc.get('Apr FY26-27')).toBe(370_000);
     // proforma and to-be-created periods are not revenue
     expect(amc.get('Sep FY26-27')).toBeUndefined();
     expect(amc.get('Dec FY26-27')).toBeUndefined();
+  });
+
+  it("a client's inactive date stops its AMC revenue on that day: payments dated before it stay, payments dated on or after it go", async () => {
+    // Gamma's order is active, so only Client.inactive_date applies. A3 pays 120,000 (placed 20 Apr 2026, its invoice
+    // date), 60,000 (period starting 1 Jun 2026) and 40,000 (period starting 1 Apr 2027, FY27-28).
+    const { start, end } = fyRange();
+    const setInactiveDate = (day: string) =>
+      h.models.client.updateOne(
+        { _id: w.gamma._id },
+        { $set: { inactive_date: ist(day) } },
+      );
+
+    // on the day the 60,000 period starts: that payment is out ("on or after"), the 20 Apr one stays
+    await setInactiveDate('2026-06-01');
+    const onTheDay = await dashboard();
+    expect(row(onTheDay.monthlyBreakdown, 'Apr FY26-27').amcRevenue).toBe(
+      370_000,
+    );
+    expect(row(onTheDay.monthlyBreakdown, 'Jun FY26-27').amcRevenue).toBe(0);
+    expect(onTheDay.summary).toEqual({
+      totalNewSalesRevenue: REVENUE_WORLD.revenue.newSales, // new sales do not follow the inactive date
+      totalAMCRevenue: REVENUE_WORLD.revenue.amc - 60_000,
+      grandTotalRevenue: REVENUE_WORLD.revenue.total - 60_000,
+    });
+    expect(
+      (await h.revenue.calculateAMCRevenue(start, end, 'monthly')).get(
+        'Jun FY26-27',
+      ),
+    ).toBeUndefined();
+    expect((await dashboard(REVENUE_WORLD.fiscalYear + 1)).summary).toEqual({
+      totalNewSalesRevenue: 55_000,
+      totalAMCRevenue: 0, // the 40,000 of 1 Apr 2027 is after the inactive date
+      grandTotalRevenue: 55_000,
+    });
+
+    // one day later the 1 Jun payment is dated BEFORE the inactive date: it stays; the 1 Apr 2027 one is still out
+    await setInactiveDate('2026-06-02');
+    const dayAfter = await dashboard();
+    expect(row(dayAfter.monthlyBreakdown, 'Jun FY26-27').amcRevenue).toBe(
+      60_000,
+    );
+    expect(dayAfter.summary.totalAMCRevenue).toBe(REVENUE_WORLD.revenue.amc);
+    expect(
+      (await dashboard(REVENUE_WORLD.fiscalYear + 1)).summary.totalAMCRevenue,
+    ).toBe(0);
+  });
+
+  it('a soft-deleted AMC still earns its revenue', async () => {
+    // Current behaviour: calculateAMCRevenue reads the AMCs with findWithDeleted(), so deleting an AMC does not
+    // take back the periods already invoiced on it. Pinned so that changing it is a decision, not an accident.
+    await h.fx.softDelete(h.models.amc, w.a2._id);
+    expect(await h.models.amc.find({ _id: w.a2._id })).toHaveLength(0); // an ordinary read no longer sees A2
+
+    const { start, end } = fyRange();
+    const amc = await h.revenue.calculateAMCRevenue(start, end, 'monthly');
+    expect(amc.get('May FY26-27')).toBe(150_000); // A2's invoiced 1 May 2026 period
+    expect([...amc.values()].reduce((sum, v) => sum + v, 0)).toBe(
+      REVENUE_WORLD.revenue.amc,
+    );
   });
 
   it('new-sales revenue ignores the inactive date: an invoice already raised on an inactive order still counts', async () => {
@@ -147,8 +225,10 @@ describe('Revenue Dashboard numbers (RevenueCalculatorService)', () => {
     expect(row(monthlyBreakdown, 'Sep FY26-27').newSalesRevenue).toBe(
       80_000 + 25_000,
     );
-    expect(summary.totalNewSalesRevenue).toBe(1_405_000);
-    expect(summary.totalAMCRevenue).toBe(580_000);
+    expect(summary.totalNewSalesRevenue).toBe(
+      REVENUE_WORLD.revenue.newSales + 25_000,
+    );
+    expect(summary.totalAMCRevenue).toBe(REVENUE_WORLD.revenue.amc);
   });
 
   it('standalone items: terms are placed by their own invoice date, a legacy item is one 100% term, deleted items and licences without a rate earn nothing', async () => {
@@ -159,23 +239,23 @@ describe('Revenue Dashboard numbers (RevenueCalculatorService)', () => {
     expect(row(monthlyBreakdown, 'Nov FY26-27').newSalesRevenue).toBe(30_000); // S1 invoice; S2 proforma
   });
 
-  it('Expected vs Collected: expected >= invoiced >= collected, and the invoiced total is the dashboard revenue', async () => {
+  it('Expected vs Collected (every AMC has a start date): expected >= invoiced >= collected, and the invoiced total is the dashboard revenue', async () => {
     const r = await expectedVsCollected();
     expect(r.fiscalYear).toBe('FY26-27');
     expect(r.newSales).toMatchObject({
-      expected: 2_045_000,
-      invoiced: 1_380_000,
-      collected: 770_000,
+      expected: REVENUE_WORLD.expected.newSales,
+      invoiced: REVENUE_WORLD.revenue.newSales,
+      collected: REVENUE_WORLD.collected.newSales,
     });
     expect(r.amc).toMatchObject({
-      expected: 745_000,
-      invoiced: 580_000,
-      collected: 310_000,
+      expected: REVENUE_WORLD.expected.amc,
+      invoiced: REVENUE_WORLD.revenue.amc,
+      collected: REVENUE_WORLD.collected.amc,
     });
     expect(r.total).toEqual({
-      expected: 2_790_000,
-      invoiced: 1_960_000,
-      collected: 1_080_000,
+      expected: REVENUE_WORLD.expected.total,
+      invoiced: REVENUE_WORLD.revenue.total,
+      collected: REVENUE_WORLD.collected.total,
     });
     expect(r.total.invoiced).toBe(
       (await dashboard()).summary.grandTotalRevenue,
@@ -195,7 +275,8 @@ describe('Revenue Dashboard numbers (RevenueCalculatorService)', () => {
       invoiced: 400_000,
       collected: 300_000,
     });
-    // July: O2 to-be-created 250,000 (PO 5 Jul) + paid 250,000
+    // July: O2 to-be-created 250,000 (PO 5 Jul) + paid 250,000; O2's paid term without an invoice date (35,000)
+    // is not placed by the PO date either
     expect(row(r.newSales.breakdown, 'Jul FY26-27')).toEqual({
       period: 'Jul FY26-27',
       expected: 500_000,
@@ -219,8 +300,8 @@ describe('Revenue Dashboard numbers (RevenueCalculatorService)', () => {
       },
     );
     const r = await expectedVsCollected();
-    expect(r.newSales.expected).toBe(2_045_000 + 20_000);
-    expect(r.newSales.invoiced).toBe(1_380_000);
+    expect(r.newSales.expected).toBe(REVENUE_WORLD.expected.newSales + 20_000);
+    expect(r.newSales.invoiced).toBe(REVENUE_WORLD.revenue.newSales);
     expect(row(r.newSales.breakdown, 'Jul FY26-27').expected).toBe(
       500_000 + 20_000,
     );

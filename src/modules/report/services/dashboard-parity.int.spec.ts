@@ -1,5 +1,9 @@
 import { useHarness } from '@test/support/harness';
 import { ist } from '@test/support/dates';
+import {
+  DrilldownCard,
+  IDrilldownQuery,
+} from '@/modules/report/dto/drilldown.dto';
 import { REVENUE_WORLD, seedRevenueWorld } from '@test/support/revenue-world';
 
 // Every card of the Revenue Dashboard opens a drill-down table. The client was
@@ -11,10 +15,13 @@ describe('Revenue Dashboard cards and their drill-down tables agree', () => {
     await seedRevenueWorld(h);
   });
 
-  const query = (card: string, extra: any = {}) => ({
-    card: card as any,
+  const query = (
+    card: DrilldownCard,
+    extra: Partial<IDrilldownQuery> = {},
+  ): IDrilldownQuery => ({
+    card,
     fiscalYear: REVENUE_WORLD.fiscalYear,
-    filter: 'monthly' as const,
+    filter: 'monthly',
     ...extra,
   });
   const total = (rows: any[]) => rows.reduce((sum, r) => sum + r.amount, 0);
@@ -129,7 +136,8 @@ describe('Revenue Dashboard cards and their drill-down tables agree', () => {
     ); // A3 Mar-Jun 2026
   });
 
-  it('an AMC without an AMC start date is in the collection tables but not in the revenue tables', async () => {
+  it('an AMC without an AMC start date: Expected vs Collected and the collection tables count it, Total Revenue and the pipeline cards do not', async () => {
+    // Current behaviour, pending a product decision: Expected vs Collected counts AMCs without an AMC start date; Total Revenue does not.
     const client = await h.fx.client({ name: 'Epsilon' });
     const order = await h.fx.order(client, {
       amc_start_date: undefined,
@@ -139,26 +147,55 @@ describe('Revenue Dashboard cards and their drill-down tables agree', () => {
       h.fx.amcPayment('2026-05-01', '2027-05-01', 'paid', 33_000),
     ]);
 
-    const revenue = (await h.drilldown.getDrilldown(query('amc-revenue'))).rows;
+    // Expected vs Collected: the paid 33,000 is expected, invoiced and collected
+    const card = await h.revenue.getExpectedVsCollected({
+      fiscalYear: REVENUE_WORLD.fiscalYear,
+      filter: 'monthly',
+    });
+    expect(card.amc).toMatchObject({
+      expected: REVENUE_WORLD.expected.amc + 33_000,
+      invoiced: REVENUE_WORLD.revenue.amc + 33_000,
+      collected: REVENUE_WORLD.collected.amc + 33_000,
+    });
+    expect(card.newSales).toMatchObject({
+      expected: REVENUE_WORLD.expected.newSales,
+      invoiced: REVENUE_WORLD.revenue.newSales,
+      collected: REVENUE_WORLD.collected.newSales,
+    });
+    expect(card.total).toEqual({
+      expected: REVENUE_WORLD.expected.total + 33_000,
+      invoiced: REVENUE_WORLD.revenue.total + 33_000,
+      collected: REVENUE_WORLD.collected.total + 33_000,
+    });
     const collection = (await h.drilldown.getDrilldown(query('amc-collection')))
       .rows;
-    expect(revenue.some((r: any) => r.clientName === 'Epsilon')).toBe(false);
     expect(
       collection.some(
         (r: any) => r.clientName === 'Epsilon' && r.amount === 33_000,
       ),
     ).toBe(true);
+    const expectedTable = (
+      await h.drilldown.getDrilldown(query('expected-vs-collected'))
+    ).rows;
+    expect(total(expectedTable)).toBe(card.total.expected);
+
+    // Total Revenue (dashboard, revenue tables) and the pipeline cards leave it out
+    const revenue = (await h.drilldown.getDrilldown(query('amc-revenue'))).rows;
+    expect(revenue.some((r: any) => r.clientName === 'Epsilon')).toBe(false);
     expect(
       (
-        await h.revenue.getExpectedVsCollected({
-          fiscalYear: 2026,
+        await h.revenue.getRevenueDashboard({
           filter: 'monthly',
+          year: REVENUE_WORLD.fiscalYear,
         })
-      ).amc.expected,
-    ).toBe(REVENUE_WORLD.expected.amc + 33_000);
-    expect(total(revenue)).toBe(
-      (await h.revenue.getRevenueDashboard({ filter: 'monthly', year: 2026 }))
-        .summary.totalAMCRevenue,
-    );
+      ).summary,
+    ).toMatchObject({ totalAMCRevenue: REVENUE_WORLD.revenue.amc });
+    expect(total(revenue)).toBe(REVENUE_WORLD.revenue.amc);
+    const pipeline = await h.drilldown.getPipelineSummary({
+      fiscalYear: REVENUE_WORLD.fiscalYear,
+    });
+    expect(pipeline.invoiced.amc).toBe(REVENUE_WORLD.revenue.amc);
+    expect(pipeline.expected.amc).toBe(REVENUE_WORLD.expected.amc);
+    expect(pipeline.expected.total).toBe(REVENUE_WORLD.expected.total);
   });
 });

@@ -9,9 +9,12 @@ import { ist, istIso } from './dates';
  * NEW SALES (all amounts in rupees)
  *   Alpha O1  PO 10 Apr:  30% paid (invoiced 12 Apr) 300,000 | 40% invoiced 15 Jun 400,000 | 30% proforma, undated 300,000
  *   Beta  O2  PO 5 Jul:   50% to be created, undated 250,000 | 50% paid (invoiced 20 Jul) 250,000
+ *                         | PAID term with NO invoice date 35,000 (bad data, see O4; O2 is fetched by the revenue query
+ *                         anyway because of its dated term, so only the per-term guard keeps this out of the revenue)
  *   Alpha O3  PO 20 Mar 2026 (FY25-26): invoiced 1 Apr 2026 (first minute of the FY) 100,000
  *                         | paid, invoiced 31 Mar 2027 (last day) 70,000 | invoiced 1 Apr 2027 (next FY) 55,000
- *   Beta  O4  PO 15 Sep:  PAID term with NO invoice date 50,000 (bad data: never revenue, never a PO-date fallback)
+ *   Beta  O4  PO 15 Sep:  PAID term with NO invoice date 50,000 (bad data: never revenue, never a PO-date fallback;
+ *                         the order has no dated term, so the revenue query does not even fetch it)
  *   Alpha C1  customization 200,000, PO 1 Aug: 'advance' paid 10 Aug 100,000 | 'balance' to be created, undated 100,000
  *   Alpha C2  legacy customization (no terms) 80,000, invoice 5 Sep
  *   Alpha C3  customization 999,999 paid 10 Sep, SOFT-DELETED
@@ -79,6 +82,7 @@ export const seedRevenueWorld = async (h: Harness) => {
     payment_terms: [
       fx.orderTerm('50% with PO', 250_000, 'to_be_created'),
       fx.orderTerm('50% on delivery', 250_000, 'paid', '2026-07-20'),
+      fx.orderTerm('Paid, invoice date never entered', 35_000, 'paid'),
     ],
   });
   const o3 = await fx.order(alpha, {
