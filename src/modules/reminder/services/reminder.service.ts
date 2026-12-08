@@ -6,7 +6,10 @@ import { Product } from '@/db/schema/product.schema';
 import { LoggerService } from '@/common/logger/services/logger.service';
 import { Client, ClientDocument } from '@/db/schema/client.schema';
 
-import { ORDER_STATUS_ENUM } from '@/common/types/enums/order.enum';
+import {
+  inactiveSince,
+  isInactiveOn,
+} from '@/modules/order/utils/inactive-rule';
 import {
   AMC,
   AMCDocument,
@@ -532,19 +535,27 @@ export class ReminderService {
   async checkAgreementExpiryAndSendReminder() {
     // This function will send reminder separately for each client for each order
     try {
-      const orders = await this.orderModel
-        .find({ status: ORDER_STATUS_ENUM.ACTIVE })
-        .populate([
-          {
-            path: 'client_id',
-            model: Client.name,
-          },
-          {
-            path: 'products',
-            model: Product.name,
-            select: 'name short_name',
-          },
-        ]);
+      const allOrders = await this.orderModel.find({}).populate([
+        {
+          path: 'client_id',
+          model: Client.name,
+        },
+        {
+          path: 'products',
+          model: Product.name,
+          select: 'name short_name',
+        },
+      ]);
+
+      // No reminders for orders or clients that are inactive as of today
+      const now = new Date();
+      const orders = allOrders.filter(
+        (order) =>
+          !isInactiveOn(
+            inactiveSince(order, (order.client_id as any)?.inactive_date),
+            now,
+          ),
+      );
 
       this.loggerService.log(
         JSON.stringify({
