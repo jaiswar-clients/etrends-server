@@ -3650,7 +3650,7 @@ export class OrderService {
             } else {
               // Check if we need to add a new payment based on current date
               if (today > new Date(lastPayment.to_date)) {
-                this.createNewPayment(
+                await this.createNewPayment(
                   order,
                   amc,
                   lastPayment,
@@ -3671,7 +3671,7 @@ export class OrderService {
           } else {
             // No agreement exists, use original logic
             if (today > new Date(lastPayment.to_date)) {
-              this.createNewPayment(
+              await this.createNewPayment(
                 order,
                 amc,
                 lastPayment,
