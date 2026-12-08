@@ -34,8 +34,7 @@ export class StorageService {
     if (/^https?:\/\//i.test(key)) {
       return key;
     }
-    // A key is a single file name; never let it point outside FILES_PATH.
-    if (key.includes('/') || key.includes('\\') || key.startsWith('..')) {
+    if (!this.isSafeKey(key)) {
       return null;
     }
 
@@ -52,6 +51,14 @@ export class StorageService {
     return `${appUrl}/v1/files/${encodeURIComponent(key)}`;
   }
 
+  /** A key is a single file name; it must never point outside FILES_PATH. */
+  private isSafeKey(key: string): boolean {
+    if (!key || key === '.') return false;
+    if (key.includes('/') || key.includes('\\')) return false;
+    if (key.startsWith('..')) return false;
+    return true;
+  }
+
   private isRegularFile(filePath: string): boolean {
     try {
       return fs.existsSync(filePath) && fs.statSync(filePath).isFile();
@@ -64,8 +71,12 @@ export class StorageService {
     if (!filename) {
       return;
     }
+    const key = toFileKey(filename);
+    if (!this.isSafeKey(key)) {
+      return;
+    }
     try {
-      const filePath = path.join(this.filesPath, filename);
+      const filePath = path.join(this.filesPath, key);
       if (fs.existsSync(filePath)) {
         fs.unlinkSync(filePath);
         this.loggerService.log(
@@ -89,6 +100,10 @@ export class StorageService {
 
     if (!file) {
       throw new BadRequestException('File is required');
+    }
+
+    if (!this.isSafeKey(fileName)) {
+      throw new BadRequestException('Invalid file name');
     }
 
     try {
