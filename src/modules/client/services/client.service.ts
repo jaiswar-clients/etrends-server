@@ -13,6 +13,12 @@ import { ORDER_STATUS_ENUM } from '@/common/types/enums/order.enum';
 import { Types } from 'mongoose';
 import { Reminder, ReminderDocument } from '@/db/schema/reminders/reminder.schema';
 import { License, LicenseDocument } from '@/db/schema/order/license.schema';
+import {
+  clientInactiveDatesOf,
+  inactiveSince,
+  isInactiveOn,
+  refKey,
+} from '@/modules/order/utils/inactive-rule';
 
 /** Auditor (license) count: base = licenses_with_base_price on new orders, additional = licenses bought later. */
 export interface IAuditorCount {
@@ -144,6 +150,44 @@ export class ClientService {
       );
     }
     return result;
+  }
+
+  /**
+   * Clients that are inactive today (ids as strings). A client is inactive when
+   * its Inactive Date is today or earlier, or when it has orders and every one
+   * of them is inactive today. A client without orders, or with an order that
+   * has no status, is active; so is a client whose orders only become inactive
+   * on a future date.
+   */
+  async getInactiveClientIds(now: Date = new Date()): Promise<Set<string>> {
+    const [clients, orders] = await Promise.all([
+      this.clientModel
+        .find({ inactive_date: { $ne: null } })
+        .select('inactive_date')
+        .lean(),
+      this.orderModel
+        .find({})
+        .select('client_id status status_logs cancelled_at')
+        .lean(),
+    ]);
+
+    const inactive = new Set<string>();
+    for (const [clientId, date] of clientInactiveDatesOf(clients as any[])) {
+      if (date <= now) inactive.add(clientId);
+    }
+
+    const withOrders = new Set<string>();
+    const withActiveOrder = new Set<string>();
+    for (const order of orders as any[]) {
+      if (!order.client_id) continue;
+      const clientId = refKey(order.client_id);
+      withOrders.add(clientId);
+      if (!isInactiveOn(inactiveSince(order), now)) withActiveOrder.add(clientId);
+    }
+    for (const clientId of withOrders) {
+      if (!withActiveOrder.has(clientId)) inactive.add(clientId);
+    }
+    return inactive;
   }
 
   async getAllClients(
@@ -383,26 +427,21 @@ export class ClientService {
         }
       }
 
-      // 6. Filter by status (active/inactive derived from orders)
-      let activeClientIds: Types.ObjectId[] = [];
+      // 6. Filter by status (active / inactive as of today, see getInactiveClientIds)
       if (filters.status && filters.status.trim() !== '') {
         const statuses = filters.status.split(',').map((s) => s.trim().toLowerCase());
-        // Only query active orders if we need to differentiate
-        if (statuses.includes('active') || statuses.includes('inactive')) {
-          activeClientIds = await this.orderModel
-            .find({ status: ORDER_STATUS_ENUM.ACTIVE })
-            .distinct('client_id');
-
-          const activeClientObjectIds = activeClientIds.map((id) =>
-            typeof id === 'string' ? new Types.ObjectId(id) : id,
-          );
-
-          if (statuses.includes('active') && !statuses.includes('inactive')) {
-            idConditions.push({ _id: { $in: activeClientObjectIds } });
-          } else if (statuses.includes('inactive') && !statuses.includes('active')) {
-            idConditions.push({ _id: { $nin: activeClientObjectIds } });
-          }
-          // If both, no additional _id filter needed
+        const wantsActive = statuses.includes('active');
+        const wantsInactive = statuses.includes('inactive');
+        // Both (or neither) selected: no additional _id filter needed
+        if (wantsActive !== wantsInactive) {
+          const inactiveClientObjectIds = [...(await this.getInactiveClientIds())]
+            .filter((id) => Types.ObjectId.isValid(id))
+            .map((id) => new Types.ObjectId(id));
+          idConditions.push({
+            _id: wantsActive
+              ? { $nin: inactiveClientObjectIds }
+              : { $in: inactiveClientObjectIds },
+          });
         }
       }
 
@@ -450,7 +489,9 @@ export class ClientService {
       let clientQuery = this.clientModel
         .find(filterQuery)
         .sort({ createdAt: -1 })
-        .select('orders name industry createdAt parent_company_id client_id');
+        .select(
+          'orders name industry createdAt parent_company_id client_id inactive_date',
+        );
 
       // Apply pagination if not fetchAll
       if (!fetchAll) {
@@ -1454,13 +1495,10 @@ export class ClientService {
         status: undefined,
       });
 
-      // Count clients with at least one active order
-      const activeClientIds = await this.orderModel
-        .find({ status: ORDER_STATUS_ENUM.ACTIVE })
-        .distinct('client_id');
-      const activeIdSet = new Set(activeClientIds.map((id) => id.toString()));
+      // Active = not inactive today (same rule as the list's status filter)
+      const inactiveIds = await this.getInactiveClientIds();
 
-      const active = clients.filter((c: any) => activeIdSet.has(c._id.toString())).length;
+      const active = clients.filter((c: any) => !inactiveIds.has(String(c._id))).length;
       const total = clients.length;
 
       return { active, inactive: total - active, total };
@@ -1507,7 +1545,7 @@ export class ClientService {
 
       const clients = await this.clientModel
         .find(query)
-        .select('name client_id industry createdAt orders')
+        .select('name client_id industry createdAt orders inactive_date')
         .lean();
 
       let filteredClients = clients
