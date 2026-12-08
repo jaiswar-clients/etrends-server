@@ -18,6 +18,7 @@ import {
   inactiveSince,
   isInactiveOn,
   refKey,
+  toValidDate,
 } from '@/modules/order/utils/inactive-rule';
 
 /** Auditor (license) count: base = licenses_with_base_price on new orders, additional = licenses bought later. */
@@ -190,6 +191,73 @@ export class ClientService {
     return inactive;
   }
 
+  /**
+   * Clients with activity in a financial year (April to March): an order
+   * purchased in it, an order payment term invoiced in it, or an AMC payment
+   * period overlapping it. Activity dated on or after the order's / client's
+   * inactive date does not count.
+   */
+  async getClientIdsInFY(financialYear: number): Promise<Set<string>> {
+    const fyStart = new Date(financialYear, 3, 1);
+    const fyEnd = new Date(financialYear + 1, 2, 31, 23, 59, 59);
+    const [clients, orders, amcs] = await Promise.all([
+      this.clientModel
+        .find({ inactive_date: { $ne: null } })
+        .select('inactive_date')
+        .lean(),
+      this.orderModel
+        .find({})
+        .select(
+          'client_id status status_logs cancelled_at purchased_date payment_terms',
+        )
+        .lean(),
+      this.amcModel
+        .find({})
+        .select('client_id order_id payments')
+        .populate({ path: 'order_id', select: 'status status_logs cancelled_at' })
+        .lean(),
+    ]);
+
+    const clientInactiveDates = clientInactiveDatesOf(clients as any[]);
+    const inFY = (date: Date | null) => !!date && date >= fyStart && date <= fyEnd;
+    const clientIds = new Set<string>();
+
+    for (const order of orders as any[]) {
+      if (!order.client_id) continue;
+      const clientId = refKey(order.client_id);
+      if (clientIds.has(clientId)) continue;
+      const since = inactiveSince(order, clientInactiveDates.get(clientId));
+      const rowDates = [
+        order.purchased_date,
+        ...(order.payment_terms || []).map((term: any) => term?.invoice_date),
+      ];
+      if (
+        rowDates.some((raw) => {
+          const date = toValidDate(raw);
+          return inFY(date) && !isInactiveOn(since, date);
+        })
+      ) {
+        clientIds.add(clientId);
+      }
+    }
+
+    for (const amc of amcs as any[]) {
+      if (!amc.client_id) continue;
+      const clientId = refKey(amc.client_id);
+      if (clientIds.has(clientId)) continue;
+      const since = inactiveSince(amc.order_id, clientInactiveDates.get(clientId));
+      const overlapsFY = (amc.payments || []).some((payment: any) => {
+        const from = toValidDate(payment?.from_date);
+        const to = toValidDate(payment?.to_date);
+        return (
+          !!from && !!to && from <= fyEnd && to >= fyStart && !isInactiveOn(since, from)
+        );
+      });
+      if (overlapsFY) clientIds.add(clientId);
+    }
+    return clientIds;
+  }
+
   async getAllClients(
     page = 1,
     limit = 10,
@@ -285,7 +353,7 @@ export class ClientService {
       let orderIdsForFilter: Types.ObjectId[] | null = null;
 
       // Skip createdAt date filtering when financialYear is provided
-      // (FY filter uses first_order_date instead)
+      // (the FY filter uses getClientIdsInFY instead)
       if (!filters.financialYear) {
         if (parsedStartDate && parsedEndDate) {
           filterQuery.createdAt = {
@@ -445,6 +513,19 @@ export class ClientService {
         }
       }
 
+      // 7. Filter by financial year: clients with an order, invoice or AMC
+      // period in it (done in the query so paging and totals stay correct)
+      if (filters.financialYear) {
+        const clientIdsInFY = await this.getClientIdsInFY(filters.financialYear);
+        idConditions.push({
+          _id: {
+            $in: [...clientIdsInFY]
+              .filter((id) => Types.ObjectId.isValid(id))
+              .map((id) => new Types.ObjectId(id)),
+          },
+        });
+      }
+
       // Merge _id conditions if any
       if (idConditions.length === 1) {
         filterQuery._id = idConditions[0]._id;
@@ -595,42 +676,18 @@ export class ClientService {
         }),
       );
 
-      // Filter by financial year (post-query, using first_order_date)
-      let filteredClients = transformedClients;
-      let fyFilteredTotal = transformedClients.length;
-      if (filters.financialYear) {
-        const fyStart = new Date(filters.financialYear, 3, 1);
-        const fyEnd = new Date(filters.financialYear + 1, 2, 31, 23, 59, 59);
-        filteredClients = transformedClients.filter((client) => {
-          if (!client.first_order_date) return false;
-          const firstOrder = new Date(client.first_order_date);
-          return firstOrder >= fyStart && firstOrder <= fyEnd;
-        });
-        fyFilteredTotal = filteredClients.length;
-      }
-
-      // When financialYear is active, paginate the filtered results in-memory
-      if (filters.financialYear && !fetchAll) {
-        const startIndex = (page - 1) * limit;
-        const endIndex = startIndex + limit;
-        filteredClients = filteredClients.slice(startIndex, endIndex);
-      }
-
       const result: any = {
-        clients: filteredClients,
+        clients: transformedClients,
       };
 
       // Add pagination info if not fetchAll
       if (!fetchAll) {
-        const actualTotal = filters.financialYear
-          ? fyFilteredTotal
-          : totalClients;
         result.pagination = {
-          total: actualTotal,
+          total: totalClients,
           page,
           limit,
-          pages: Math.ceil(actualTotal / limit),
-          hasNextPage: page < Math.ceil(actualTotal / limit),
+          pages: Math.ceil(totalClients / limit),
+          hasNextPage: page < Math.ceil(totalClients / limit),
           hasPreviousPage: page > 1,
         };
       }

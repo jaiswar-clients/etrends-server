@@ -112,3 +112,107 @@ describe('ClientService.getClientStats', () => {
     expect(await service.getClientStats({})).toEqual({ active: 2, inactive: 1, total: 3 });
   });
 });
+
+describe('ClientService.getClientIdsInFY (items #9 / #17)', () => {
+  const [a, b, c, dd, e, f, g] = [oid(), oid(), oid(), oid(), oid(), oid(), oid()];
+  const term = (invoiceDate: string) => ({ invoice_date: invoiceDate, status: 'invoice' });
+  const order = (client: Types.ObjectId, purchased: string, extra: any = {}) => ({
+    _id: oid(),
+    client_id: String(client),
+    status: 'active',
+    purchased_date: d(purchased),
+    payment_terms: [],
+    ...extra,
+  });
+  const inactiveOrder = {
+    status: 'inactive',
+    status_logs: [{ to: 'inactive', date: d('2025-06-01') }],
+  };
+  const amcOf = (client: Types.ObjectId, orderRef: any, from: string, to: string) => ({
+    _id: oid(),
+    client_id: client,
+    order_id: orderRef,
+    payments: [{ from_date: d(from), to_date: d(to) }],
+  });
+
+  const service = build({
+    client: {
+      find: jest.fn(() =>
+        chain([
+          { _id: f, inactive_date: d('2026-06-01') },
+          { _id: g, inactive_date: d('2026-06-01') },
+        ]),
+      ),
+    },
+    order: {
+      find: jest.fn(() =>
+        chain([
+          // A: an old client invoiced in the FY (invoice_date is an ISO string)
+          order(a, '2015-03-16', { payment_terms: [term('2026-05-10T00:00:00.000Z')] }),
+          // B: purchased in the FY
+          order(b, '2026-06-01'),
+          // D: nothing in the FY
+          order(dd, '2020-05-01', { payment_terms: [term('2021-05-10T00:00:00.000Z')] }),
+          // E: only an AMC period, on an order inactive since June 2025
+          order(e, '2015-03-16', inactiveOrder),
+          // F: invoiced after its client Inactive Date, G: before it
+          order(f, '2018-01-10', { payment_terms: [term('2026-09-01T00:00:00.000Z')] }),
+          order(g, '2018-01-10', { payment_terms: [term('2026-05-10T00:00:00.000Z')] }),
+        ]),
+      ),
+    },
+    amc: {
+      find: jest.fn(() =>
+        chain([
+          // C: only an AMC period overlapping the FY (Air Niugini)
+          amcOf(c, { status: 'active' }, '2026-02-01', '2027-01-31'),
+          amcOf(dd, { status: 'active' }, '2019-05-01', '2020-04-30'),
+          amcOf(e, inactiveOrder, '2026-05-01', '2027-04-30'),
+        ]),
+      ),
+    },
+  });
+
+  it('is a client with an order, an invoiced term or an AMC period in the FY, before any inactive date', async () => {
+    const ids = await service.getClientIdsInFY(2026);
+
+    expect([...ids].sort()).toEqual([a, b, c, g].map(String).sort());
+  });
+
+  it('uses April to March', async () => {
+    expect((await service.getClientIdsInFY(2025)).has(String(c))).toBe(true); // period starts Feb 2026
+    expect((await service.getClientIdsInFY(2027)).has(String(c))).toBe(false); // ended Jan 2027
+  });
+});
+
+describe('ClientService.getAllClients financial year', () => {
+  it('filters in the query, so paging and totals cover every client of the FY', async () => {
+    const docs = Array.from({ length: 10 }, (_, i) => ({
+      _id: oid(),
+      orders: [],
+      toObject() {
+        return { _id: this._id, name: 'Client ' + i };
+      },
+    }));
+    const query = chain(docs);
+    const [x, y] = [oid(), oid()];
+    const countDocuments = jest.fn().mockResolvedValue(25);
+    const service = build({
+      client: { countDocuments, find: jest.fn(() => query) },
+      order: {
+        collection: {
+          find: () => ({ project: () => ({ toArray: () => Promise.resolve([]) }) }),
+        },
+      },
+    });
+    jest.spyOn(service, 'getClientIdsInFY').mockResolvedValue(new Set([String(x), String(y)]));
+
+    const res = await service.getAllClients(2, 10, false, { financialYear: 2026 });
+
+    expect(countDocuments.mock.calls[0][0]._id).toEqual({ $in: [x, y] });
+    expect(query.skip).toHaveBeenCalledWith(10);
+    expect(query.limit).toHaveBeenCalledWith(10);
+    expect(res.clients).toHaveLength(10);
+    expect(res.pagination).toMatchObject({ total: 25, page: 2, pages: 3 });
+  });
+});
