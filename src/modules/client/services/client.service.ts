@@ -1438,7 +1438,7 @@ export class ClientService {
 
         totalBalance += orderTotalValue - receivedPayments;
 
-        if (amc.payments.length > 1) {
+        if (amc?.payments?.length > 1) {
           // exclude first payment as it is free
           const amcPayments = amc.payments.slice(1);
           const totalPaidAmcs = amcPayments.filter(
@@ -1740,31 +1740,37 @@ export class ClientService {
         );
       }
 
-      // 3. Delete all orders associated with this client
-      // This will cascade to Licenses, Customizations, and AdditionalServices (they have order_id references)
-      const orderIds = client.orders || [];
-      if (orderIds.length > 0) {
-        this.loggerService.log(
+      // 3. A client that still has orders cannot be deleted: that would wipe its
+      // orders, invoices and AMC history (this is what made old data "disappear").
+      // Orders link to the client by client_id (a string in old rows) and from
+      // the client's own orders list.
+      // client.orders is a Mixed array, so normalise its ids for the raw query.
+      const listedOrderIds = (client.orders || [])
+        .map((order: any) => refKey(order))
+        .filter((id: string) => Types.ObjectId.isValid(id))
+        .map((id: string) => new Types.ObjectId(id));
+      const orderCount = await this.orderModel.collection.countDocuments({
+        deleted: { $ne: true },
+        $or: [
+          { client_id: { $in: [clientId, new Types.ObjectId(clientId)] } },
+          { _id: { $in: listedOrderIds } },
+        ],
+      });
+      if (orderCount > 0) {
+        this.loggerService.warn(
           JSON.stringify({
-            message: 'deleteClient: Deleting associated orders',
+            message: 'deleteClient: Client still has orders, refusing to delete',
             clientId,
-            orderCount: orderIds.length,
+            orderCount,
           }),
         );
-        await this.orderModel.deleteMany({ _id: { $in: orderIds } });
+        throw new HttpException(
+          `This client still has ${orderCount} order(s) with their invoices and AMC history, so it cannot be deleted. Mark its orders inactive, or set the client's Inactive Date, instead.`,
+          HttpStatus.BAD_REQUEST,
+        );
       }
 
-      // 4. Delete all AMCs directly associated with this client (via client_id)
-      // Note: AMCs linked to orders will be deleted when orders are deleted
-      this.loggerService.log(
-        JSON.stringify({
-          message: 'deleteClient: Deleting AMCs associated with this client',
-          clientId,
-        }),
-      );
-      await this.amcModel.deleteMany({ client_id: new Types.ObjectId(clientId) });
-
-      // 5. Delete all reminders associated with this client
+      // 4. Delete all reminders associated with this client
       this.loggerService.log(
         JSON.stringify({
           message: 'deleteClient: Deleting associated reminders',
@@ -1773,7 +1779,7 @@ export class ClientService {
       );
       await this.reminderModel.deleteMany({ client_id: new Types.ObjectId(clientId) });
 
-      // 6. If client has a parent company, remove from parent's child_companies array
+      // 5. If client has a parent company, remove from parent's child_companies array
       if (client.parent_company_id) {
         this.loggerService.log(
           JSON.stringify({
@@ -1788,7 +1794,7 @@ export class ClientService {
         );
       }
 
-      // 7. Finally, delete the client
+      // 6. Finally, delete the client
       await this.clientModel.deleteById(clientId);
 
       this.loggerService.log(

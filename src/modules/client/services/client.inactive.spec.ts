@@ -216,3 +216,92 @@ describe('ClientService.getAllClients financial year', () => {
     expect(res.pagination).toMatchObject({ total: 25, page: 2, pages: 3 });
   });
 });
+
+describe('ClientService.deleteClient (item #4)', () => {
+  const clientId = String(oid());
+  const setup = (orderCount: number) => {
+    const clientModel = {
+      findById: jest.fn().mockResolvedValue({
+        _id: clientId,
+        name: 'Acme',
+        orders: orderCount ? [oid()] : [],
+        is_parent_company: false,
+      }),
+      deleteById: jest.fn().mockResolvedValue(undefined),
+      updateOne: jest.fn(),
+    };
+    const orderModel = {
+      collection: { countDocuments: jest.fn().mockResolvedValue(orderCount) },
+      deleteMany: jest.fn(),
+    };
+    const amcModel = { deleteMany: jest.fn() };
+    const reminderModel = { deleteMany: jest.fn().mockResolvedValue(undefined) };
+    const service = build({
+      client: clientModel,
+      order: orderModel,
+      amc: amcModel,
+      reminder: reminderModel,
+    });
+    return { service, clientModel, orderModel, amcModel, reminderModel };
+  };
+
+  it('refuses with 400 while the client has orders and deletes nothing', async () => {
+    const { service, clientModel, orderModel, amcModel } = setup(3);
+
+    await expect(service.deleteClient(clientId)).rejects.toMatchObject({ status: 400 });
+    await expect(service.deleteClient(clientId)).rejects.toThrow(
+      /Mark its orders inactive, or set the client's Inactive Date/,
+    );
+    expect(orderModel.deleteMany).not.toHaveBeenCalled();
+    expect(amcModel.deleteMany).not.toHaveBeenCalled();
+    expect(clientModel.deleteById).not.toHaveBeenCalled();
+  });
+
+  it('looks for orders by client_id (string or ObjectId) and by the ids on the client', async () => {
+    const { service, orderModel } = setup(1);
+
+    await service.deleteClient(clientId).catch(() => undefined);
+
+    const query = orderModel.collection.countDocuments.mock.calls[0][0];
+    expect(query.deleted).toEqual({ $ne: true });
+    expect(query.$or[0].client_id.$in.map(String)).toEqual([clientId, clientId]);
+    expect(query.$or[1]._id.$in).toHaveLength(1);
+  });
+
+  it('still soft-deletes a client with no orders', async () => {
+    const { service, clientModel, orderModel, reminderModel } = setup(0);
+
+    const res = await service.deleteClient(clientId);
+
+    expect(res.deletedId).toBe(clientId);
+    expect(clientModel.deleteById).toHaveBeenCalledWith(clientId);
+    expect(reminderModel.deleteMany).toHaveBeenCalled();
+    expect(orderModel.deleteMany).not.toHaveBeenCalled();
+  });
+});
+
+describe('ClientService.getProfitFromClient (item #16)', () => {
+  it('lists the orders of a client even when one order has no AMC', async () => {
+    const withAmc = {
+      _id: oid(),
+      base_cost: 1000,
+      status: 'active',
+      products: [],
+      amc_id: {
+        amount: 200,
+        payments: [{ status: 'paid' }, { status: 'paid' }, { status: 'to_be_created' }],
+      },
+    };
+    const noAmc = { _id: oid(), base_cost: 500, status: 'inactive', products: [], amc_id: null };
+    const service = build({
+      client: { findById: jest.fn().mockResolvedValue({ _id: 'c1', orders: [withAmc._id, noAmc._id] }) },
+      order: { find: jest.fn(() => ({ populate: () => Promise.resolve([withAmc, noAmc]) })) },
+    });
+
+    const res = await service.getProfitFromClient('c1');
+
+    expect(res.orders).toHaveLength(2);
+    expect(res.total_profit).toBe(1500);
+    expect(res.total_amc_collection).toBe(200); // one paid renewal; the first payment is free
+  });
+});
