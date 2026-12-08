@@ -406,6 +406,42 @@ describe('Orders: create, edit, cancel, delete (OrderService)', () => {
       expect(owner.amcs.map(String)).toEqual([String(otherAmc._id)]);
     });
 
+    it("an order without an AMC deletes only its own reminders: other orders' and standalone reminders stay", async () => {
+      // Past bug: the reminder filter held { amc_id: undefined }, which matched every reminder with no amc_id
+      const client = await h.fx.client();
+      const order = await h.fx.order(client); // no AMC: order.amc_id is not set
+      const other = await h.fx.order(client);
+      const otherAmc = await h.fx.amc(client, other);
+      const licence = await h.fx.license(order);
+      await h.models.order.updateOne(
+        { _id: order._id },
+        { $set: { licenses: [licence._id] } },
+      );
+      const reminder = (reminder_id: string, ids: Record<string, unknown>) => ({
+        reminder_id,
+        from: 'a',
+        to: 'b',
+        subject: 's',
+        ...ids,
+      });
+      await h.models.reminder.collection.insertMany([
+        reminder('own-order', { order_id: order._id }),
+        reminder('own-licence', { license_id: licence._id }),
+        reminder('other-order', { order_id: other._id }),
+        reminder('other-amc', { amc_id: otherAmc._id }),
+        reminder('standalone', {}),
+      ]);
+
+      await h.orderService.deleteOrderById(String(order._id));
+
+      expect(await storedOrder(order._id)).toBeNull();
+      expect(
+        (await h.models.reminder.collection.find({}).toArray())
+          .map((r: any) => r.reminder_id)
+          .sort(),
+      ).toEqual(['other-amc', 'other-order', 'standalone']);
+    });
+
     it('also takes the order off a client whose lists hold string ids (older rows)', async () => {
       const client = await h.fx.client();
       const order = await h.fx.order(client);

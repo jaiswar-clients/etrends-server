@@ -4910,12 +4910,14 @@ export class OrderService {
       // Since Reminder model isn't directly injected in this service
       // Get the Reminder model using connection from one of our other models
 
+      // An order without an AMC has no amc_id clause: { amc_id: undefined } would
+      // match every reminder that has no amc_id (other orders' and standalone ones).
       await this.reminderModel.deleteMany({
         $or: [
           { order_id: orderId },
           { license_id: { $in: order.licenses || [] } },
           { customization_id: { $in: order.customizations || [] } },
-          { amc_id: order.amc_id },
+          ...(order.amc_id ? [{ amc_id: order.amc_id }] : []),
         ],
       });
 
@@ -4930,8 +4932,15 @@ export class OrderService {
         );
         // client.orders / client.amcs are arrays of Mixed (no casting): the ids are
         // ObjectIds in new rows and strings in old ones, so pull both forms.
-        const idForms = (id: unknown) =>
-          id ? [String(id), new Types.ObjectId(String(id))] : [];
+        // A malformed id (it is Mixed) is pulled by its string form only: it must not
+        // throw once the documents are already deleted.
+        const idForms = (id: unknown) => {
+          if (!id) return [];
+          const text = String(id);
+          return Types.ObjectId.isValid(text)
+            ? [text, new Types.ObjectId(text)]
+            : [text];
+        };
         await this.clientModel.findByIdAndUpdate(clientId, {
           $pull: {
             orders: { $in: idForms(orderId) },
