@@ -35,15 +35,28 @@ const toKey = (v) => {
 const SPEC = {
   orders: {
     flat: ['purchase_order_document'],
-    arrays: { payment_terms: ['invoice_document'], agreements: ['document'], other_documents: ['url'] },
+    arrays: {
+      payment_terms: ['invoice_document'],
+      agreements: ['document'],
+      other_documents: ['url'],
+    },
   },
-  licenses: { flat: ['purchase_order_document', 'invoice_document'], arrays: { payment_terms: ['invoice_document'] } },
-  customizations: { flat: ['purchase_order_document', 'invoice_document'], arrays: { payment_terms: ['invoice_document'] } },
+  licenses: {
+    flat: ['purchase_order_document', 'invoice_document'],
+    arrays: { payment_terms: ['invoice_document'] },
+  },
+  customizations: {
+    flat: ['purchase_order_document', 'invoice_document'],
+    arrays: { payment_terms: ['invoice_document'] },
+  },
   additionalservices: {
     flat: ['purchase_order_document', 'invoice_document', 'service_document'],
     arrays: { payment_terms: ['invoice_document'] },
   },
-  amcs: { flat: [], arrays: { payments: ['invoice_document', 'purchase_order_document'] } },
+  amcs: {
+    flat: [],
+    arrays: { payments: ['invoice_document', 'purchase_order_document'] },
+  },
 };
 
 const report = {};
@@ -53,7 +66,8 @@ let skipped = 0;
 const count = (key) => {
   report[key] = (report[key] || 0) + 1;
 };
-const idText = (id) => (id && typeof id.toHexString === 'function' ? id.toHexString() : String(id));
+const idText = (id) =>
+  id && typeof id.toHexString === 'function' ? id.toHexString() : String(id);
 
 for (const [coll, spec] of Object.entries(SPEC)) {
   let docsChanged = 0;
@@ -72,7 +86,11 @@ for (const [coll, spec] of Object.entries(SPEC)) {
         if (!item) return;
         for (const f of fields) {
           if (isAbsoluteFileUrl(item[f])) {
-            changes.push({ path: arr + '.' + i + '.' + f, from: item[f], to: toKey(item[f]) });
+            changes.push({
+              path: arr + '.' + i + '.' + f,
+              from: item[f],
+              to: toKey(item[f]),
+            });
             count(coll + '.' + arr + '.' + f);
           }
         }
@@ -81,11 +99,20 @@ for (const [coll, spec] of Object.entries(SPEC)) {
     if (!changes.length) return;
 
     docsChanged++;
-    changedDocs.push(coll + ' ' + idText(doc._id) + ' ' + changes.map((c) => c.path).join(', '));
+    changedDocs.push(
+      coll +
+        ' ' +
+        idText(doc._id) +
+        ' ' +
+        changes.map((c) => c.path).join(', '),
+    );
     if (APPLY) {
       for (const c of changes) {
         // Filter on the old value: a concurrent write to this path is never overwritten
-        const res = db[coll].updateOne({ _id: doc._id, [c.path]: c.from }, { $set: { [c.path]: c.to } });
+        const res = db[coll].updateOne(
+          { _id: doc._id, [c.path]: c.from },
+          { $set: { [c.path]: c.to } },
+        );
         if (res.modifiedCount === 1) applied++;
         else skipped++;
       }
@@ -95,7 +122,8 @@ for (const [coll, spec] of Object.entries(SPEC)) {
 }
 
 changedDocs.slice(0, MAX_LOG_LINES).forEach((line) => print(line));
-if (changedDocs.length > MAX_LOG_LINES) print('... ' + (changedDocs.length - MAX_LOG_LINES) + ' more');
+if (changedDocs.length > MAX_LOG_LINES)
+  print('... ' + (changedDocs.length - MAX_LOG_LINES) + ' more');
 if (APPLY) {
   report['updates applied'] = applied;
   report['updates skipped (value changed meanwhile, re-run)'] = skipped;
