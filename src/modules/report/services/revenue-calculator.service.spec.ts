@@ -268,38 +268,6 @@ describe('RevenueCalculatorService', () => {
 
       expect(result.size).toBe(0);
     });
-
-    it('should use payment.from_date for range eligibility but amc_start_date for grouping', async () => {
-      const mockAMCs = [
-        {
-          _id: new Types.ObjectId(),
-          order_id: {
-            _id: new Types.ObjectId(),
-            amc_start_date: new Date('2022-04-01'), // AMC started in FY22-23
-          },
-          payments: [
-            // Payment in FY23-24 range
-            { from_date: new Date('2023-04-01'), amc_rate_amount: 1000, status: PAYMENT_STATUS_ENUM.PAID },
-            // Payment outside range
-            { from_date: new Date('2024-04-01'), amc_rate_amount: 1200, status: PAYMENT_STATUS_ENUM.PAID },
-          ],
-        },
-      ];
-
-      jest.spyOn(amcModel, 'findWithDeleted').mockReturnValue({
-        populate: jest.fn().mockReturnValue({
-          lean: jest.fn().mockResolvedValue(mockAMCs),
-        }),
-      } as any);
-
-      const start = new Date('2023-04-01');
-      const end = new Date('2024-03-31');
-      const result = await service.calculateAMCRevenue(start, end, 'yearly');
-
-      // Grouped by amc_start_date (FY22-23) even though payment is in FY23-24
-      expect(result.get('FY22-23')).toBe(1000);
-      expect(result.has('FY23-24')).toBe(false);
-    });
   });
 
   describe('amcRowDate (AMC invoiced in a later FY counts in the invoice FY)', () => {
@@ -833,6 +801,7 @@ describe('RevenueCalculatorService', () => {
           order_id: new Types.ObjectId(),
           invoice_date: new Date('2023-07-20'),
           total_license: 10,
+          rate: { amount: 100 }, // licence revenue = rate.amount x total_license
           payment_status: 'paid',
         },
       ];
@@ -907,52 +876,6 @@ describe('RevenueCalculatorService', () => {
 
       expect(result.get('May FY23-24')).toBe(5000);
       expect(result.get('Jun FY23-24')).toBe(3000);
-    });
-
-    it('should compute license cost from base_cost / licenses_with_base_price when cost_per_license is 0', async () => {
-      const mockLicenses = [
-        {
-          _id: new Types.ObjectId(),
-          order_id: new Types.ObjectId(),
-          invoice_date: new Date('2023-08-15'),
-          total_license: 10,
-          payment_status: 'paid',
-        },
-      ];
-
-      const mockLinkedOrder = {
-        _id: mockLicenses[0].order_id,
-        cost_per_license: 0,
-        base_cost: 1000000,
-        licenses_with_base_price: 25,
-      };
-
-      jest.spyOn(orderModel, 'find').mockReturnValue({
-        populate: jest.fn().mockReturnValue({
-          lean: jest.fn().mockResolvedValue([]),
-        }),
-      } as any);
-
-      jest.spyOn(customizationModel, 'find').mockReturnValue({
-        lean: jest.fn().mockResolvedValue([]),
-      } as any);
-
-      jest.spyOn(licenseModel, 'find').mockReturnValue({
-        lean: jest.fn().mockResolvedValue(mockLicenses),
-      } as any);
-
-      jest.spyOn(orderModel, 'findById').mockReturnValue({
-        select: jest.fn().mockReturnValue({
-          lean: jest.fn().mockResolvedValue(mockLinkedOrder),
-        }),
-      } as any);
-
-      const start = new Date('2023-04-01');
-      const end = new Date('2024-03-31');
-      const result = await service.calculateNewSalesRevenue(start, end, 'monthly');
-
-      // 10 licenses * (1,000,000 / 25) = 10 * 40,000 = 400,000
-      expect(result.get('Aug FY23-24')).toBe(400000);
     });
   });
 
