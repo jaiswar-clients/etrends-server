@@ -14,6 +14,14 @@ import { Types } from 'mongoose';
 import { Reminder, ReminderDocument } from '@/db/schema/reminders/reminder.schema';
 import { License, LicenseDocument } from '@/db/schema/order/license.schema';
 import {
+  Customization,
+  CustomizationDocument,
+} from '@/db/schema/order/customization.schema';
+import {
+  AdditionalService,
+  AdditionalServiceDocument,
+} from '@/db/schema/order/additional-service.schema';
+import {
   clientInactiveDatesOf,
   inactiveSince,
   isInactiveOn,
@@ -65,6 +73,10 @@ export class ClientService {
     @InjectModel(License.name)
     private licenseModel: SoftDeleteModel<LicenseDocument>,
     private loggerService: LoggerService,
+    @InjectModel(Customization.name)
+    private customizationModel: SoftDeleteModel<CustomizationDocument>,
+    @InjectModel(AdditionalService.name)
+    private additionalServiceModel: SoftDeleteModel<AdditionalServiceDocument>,
   ) {}
 
   /**
@@ -192,37 +204,66 @@ export class ClientService {
   }
 
   /**
-   * Clients with activity in a financial year (April to March): an order
-   * purchased in it, an order payment term invoiced in it, or an AMC payment
-   * period overlapping it. Activity dated on or after the order's / client's
-   * inactive date does not count.
+   * Clients with activity in a financial year (April to March), the same
+   * activity the Purchases FY filter counts: an order purchased in it, an order
+   * payment term invoiced in it, a standalone licence / customization /
+   * additional service dated in it (its invoice date, a payment term's invoice
+   * date or its purchase date) or an AMC payment period overlapping it.
+   * Activity dated on or after the order's / client's inactive date does not
+   * count. Standalone items have no client_id: the client is the one of the
+   * item's order.
    */
   async getClientIdsInFY(financialYear: number): Promise<Set<string>> {
     const fyStart = new Date(financialYear, 3, 1);
     const fyEnd = new Date(financialYear + 1, 2, 31, 23, 59, 59);
-    const [clients, orders, amcs] = await Promise.all([
-      this.clientModel
-        .find({ inactive_date: { $ne: null } })
-        .select('inactive_date')
-        .lean(),
-      this.orderModel
-        .find({})
-        .select(
-          'client_id status status_logs cancelled_at purchased_date payment_terms',
-        )
-        .lean(),
-      this.amcModel
-        .find({})
-        .select('client_id order_id payments')
-        .populate({ path: 'order_id', select: 'status status_logs cancelled_at' })
-        .lean(),
-    ]);
+    // Raw collection reads (as the Purchases FY filter does): order_id is a
+    // string in old rows, and old rows keep their date in invoice_date,
+    // purchase_date (licences) or purchased_date (the others).
+    const standaloneItems = (model: { collection: any }): Promise<any[]> =>
+      model.collection
+        .find({ deleted: { $ne: true } })
+        .project({
+          order_id: 1,
+          invoice_date: 1,
+          purchase_date: 1,
+          purchased_date: 1,
+          'payment_terms.invoice_date': 1,
+        })
+        .toArray();
+    const [clients, orders, amcs, licenses, customizations, additionalServices] =
+      await Promise.all([
+        this.clientModel
+          .find({ inactive_date: { $ne: null } })
+          .select('inactive_date')
+          .lean(),
+        this.orderModel
+          .find({})
+          .select(
+            'client_id status status_logs cancelled_at purchased_date payment_terms',
+          )
+          .lean(),
+        this.amcModel
+          .find({})
+          .select('client_id order_id payments')
+          .populate({ path: 'order_id', select: 'status status_logs cancelled_at' })
+          .lean(),
+        standaloneItems(this.licenseModel),
+        standaloneItems(this.customizationModel),
+        standaloneItems(this.additionalServiceModel),
+      ]);
 
     const clientInactiveDates = clientInactiveDatesOf(clients as any[]);
     const inFY = (date: Date | null) => !!date && date >= fyStart && date <= fyEnd;
+    // A row dated in the FY counts unless it is dated on or after the inactive date.
+    const countsInFY = (raw: unknown, since: Date | null) => {
+      const date = toValidDate(raw);
+      return inFY(date) && !isInactiveOn(since, date);
+    };
     const clientIds = new Set<string>();
+    const orderById = new Map<string, any>();
 
     for (const order of orders as any[]) {
+      orderById.set(refKey(order._id), order);
       if (!order.client_id) continue;
       const clientId = refKey(order.client_id);
       if (clientIds.has(clientId)) continue;
@@ -231,14 +272,25 @@ export class ClientService {
         order.purchased_date,
         ...(order.payment_terms || []).map((term: any) => term?.invoice_date),
       ];
-      if (
-        rowDates.some((raw) => {
-          const date = toValidDate(raw);
-          return inFY(date) && !isInactiveOn(since, date);
-        })
-      ) {
-        clientIds.add(clientId);
-      }
+      if (rowDates.some((raw) => countsInFY(raw, since))) clientIds.add(clientId);
+    }
+
+    // Standalone licences / customizations / additional services have no
+    // client_id: the client is the one of the item's order (and so is the
+    // inactive date that applies).
+    for (const item of [...licenses, ...customizations, ...additionalServices]) {
+      const order = orderById.get(refKey(item.order_id));
+      if (!order?.client_id) continue;
+      const clientId = refKey(order.client_id);
+      if (clientIds.has(clientId)) continue;
+      const since = inactiveSince(order, clientInactiveDates.get(clientId));
+      const itemDates = [
+        item.invoice_date,
+        item.purchase_date,
+        item.purchased_date,
+        ...(item.payment_terms || []).map((term: any) => term?.invoice_date),
+      ];
+      if (itemDates.some((raw) => countsInFY(raw, since))) clientIds.add(clientId);
     }
 
     for (const amc of amcs as any[]) {
@@ -1765,7 +1817,7 @@ export class ClientService {
           }),
         );
         throw new HttpException(
-          `This client still has ${orderCount} order(s) with their invoices and AMC history, so it cannot be deleted. Mark its orders inactive, or set the client's Inactive Date, instead.`,
+          `This client still has ${orderCount} order(s). Delete those orders first, or set the client's Inactive Date / mark the orders inactive to keep their history.`,
           HttpStatus.BAD_REQUEST,
         );
       }

@@ -16,6 +16,14 @@ const chain = (data: any) => {
   return c;
 };
 
+// Raw collection mock: collection.find(query).project(fields).toArray() -> rows (the query is not applied)
+const rawCollection = (rows: any[] = []) => {
+  const find = jest.fn((_query: any) => ({
+    project: () => ({ toArray: () => Promise.resolve(rows) }),
+  }));
+  return { collection: { find } };
+};
+
 const build = (models: Record<string, any>) =>
   new (ClientService as any)(
     models.client ?? {},
@@ -23,15 +31,17 @@ const build = (models: Record<string, any>) =>
     models.product ?? {},
     models.amc ?? {},
     models.reminder ?? {},
-    models.license ?? {},
+    models.license ?? rawCollection(),
     logger,
+    models.customization ?? rawCollection(),
+    models.additionalService ?? rawCollection(),
   ) as ClientService;
 
 const oid = () => new Types.ObjectId();
 const d = (iso: string) => new Date(iso);
 
 describe('ClientService.getInactiveClientIds (item #15)', () => {
-  const [c1, c2, c3, c4, c5, c6] = [oid(), oid(), oid(), oid(), oid(), oid()];
+  const [c1, c2, c3, c4, c5, c6, c7, c8] = [oid(), oid(), oid(), oid(), oid(), oid(), oid(), oid()];
   const now = d('2026-12-08T00:00:00.000Z');
   const inactiveOrder = (client: Types.ObjectId, since = '2025-03-31') => ({
     _id: oid(),
@@ -43,7 +53,12 @@ describe('ClientService.getInactiveClientIds (item #15)', () => {
   const service = build({
     client: {
       find: jest.fn(() =>
-        chain([{ _id: c1, inactive_date: d('2026-03-31') }, { _id: c3 }]),
+        chain([
+          { _id: c1, inactive_date: d('2026-03-31') },
+          { _id: c3 },
+          { _id: c7, inactive_date: d('2027-01-31') }, // Inactive Date still in the future, no orders
+          { _id: c8, inactive_date: d('2027-01-31') }, // same, with an active order
+        ]),
       ),
     },
     order: {
@@ -55,6 +70,7 @@ describe('ClientService.getInactiveClientIds (item #15)', () => {
           { _id: oid(), client_id: c4, status: 'active' }, // one active order is enough
           { _id: oid(), client_id: String(c5) }, // legacy order without a status
           inactiveOrder(c6, '2027-01-31'), // inactive from a future date: still active today
+          { _id: oid(), client_id: String(c8), status: 'active' },
         ]),
       ),
     },
@@ -72,6 +88,16 @@ describe('ClientService.getInactiveClientIds (item #15)', () => {
     for (const active of [c3, c4, c5, c6]) {
       expect(inactive.has(String(active))).toBe(false);
     }
+  });
+
+  it('keeps a client with a future Inactive Date active until that date is reached', async () => {
+    const before = await service.getInactiveClientIds(now);
+    expect(before.has(String(c7))).toBe(false);
+    expect(before.has(String(c8))).toBe(false);
+
+    const after = await service.getInactiveClientIds(d('2027-02-01T00:00:00.000Z'));
+    expect(after.has(String(c7))).toBe(true);
+    expect(after.has(String(c8))).toBe(true); // the client date covers its active order too
   });
 });
 
@@ -185,6 +211,121 @@ describe('ClientService.getClientIdsInFY (items #9 / #17)', () => {
   });
 });
 
+describe('ClientService.getClientIdsInFY standalone items', () => {
+  const [a, b, c, dd, e, f, g, h, i] = [oid(), oid(), oid(), oid(), oid(), oid(), oid(), oid(), oid()];
+  const term = (invoiceDate: string) => ({ invoice_date: invoiceDate, status: 'invoice' });
+  // Every client's own order is old and has nothing in FY 2026-27, so only the items can count.
+  const order = (client: Types.ObjectId, extra: any = {}) => ({
+    _id: oid(),
+    client_id: String(client), // orders store client_id as a string
+    status: 'active',
+    purchased_date: d('2018-01-10'),
+    payment_terms: [],
+    ...extra,
+  });
+  const orders = {
+    a: order(a),
+    b: order(b),
+    c: order(c),
+    dd: order(dd),
+    e: order(e, { status: 'inactive', status_logs: [{ to: 'inactive', date: d('2025-06-01') }] }),
+    f: order(f), // its client has an Inactive Date, 2026-06-01
+    g: order(g),
+    h: order(h),
+    i: order(i),
+  };
+  const orphanOrderId = String(oid()); // an item whose order is not in the list (deleted)
+
+  const licenses = [
+    // A: invoiced in the FY; order_id is a string in old rows
+    { order_id: String(orders.a._id), invoice_date: d('2026-05-10') },
+    // B: purchased and invoiced in 2024, outside the FY
+    { order_id: String(orders.b._id), purchase_date: d('2024-04-01'), invoice_date: d('2024-05-10') },
+    // E: purchased in the FY, but the order went inactive in June 2025
+    { order_id: String(orders.e._id), purchase_date: d('2026-05-10') },
+    // F: invoiced after its client's Inactive Date
+    { order_id: String(orders.f._id), invoice_date: d('2026-09-01') },
+    // G: purchased in the FY, never invoiced
+    { order_id: orders.g._id, purchase_date: d('2026-08-01') },
+    { order_id: orphanOrderId, invoice_date: d('2026-05-10') },
+  ];
+  const customizations = [
+    // C: only a payment term invoiced in the FY (invoice_date is an ISO string on terms)
+    {
+      order_id: orders.c._id,
+      invoice_date: d('2025-01-10'),
+      payment_terms: [term('2025-01-10T00:00:00.000Z'), term('2026-07-10T00:00:00.000Z')],
+    },
+    // H: terms invoiced after the FY
+    { order_id: String(orders.h._id), payment_terms: [term('2027-05-10T00:00:00.000Z')] },
+  ];
+  const additionalServices = [
+    // D: purchased in the FY
+    { order_id: String(orders.dd._id), purchased_date: d('2026-12-01') },
+    // I: an item without any date
+    { order_id: String(orders.i._id) },
+  ];
+
+  const licenseModel = rawCollection(licenses);
+  const customizationModel = rawCollection(customizations);
+  const additionalServiceModel = rawCollection(additionalServices);
+  const service = build({
+    client: { find: jest.fn(() => chain([{ _id: f, inactive_date: d('2026-06-01') }])) },
+    order: { find: jest.fn(() => chain(Object.values(orders))) },
+    amc: { find: jest.fn(() => chain([])) },
+    license: licenseModel,
+    customization: customizationModel,
+    additionalService: additionalServiceModel,
+  });
+
+  it('counts a client whose only FY activity is a standalone licence, customization or additional service dated in it', async () => {
+    const ids = await service.getClientIdsInFY(2026);
+
+    expect([...ids].sort()).toEqual([a, c, dd, g].map(String).sort());
+  });
+
+  it('does not count items dated outside the FY, undated ones, or ones of an unknown order', async () => {
+    const ids = await service.getClientIdsInFY(2026);
+
+    for (const client of [b, h, i]) expect(ids.has(String(client))).toBe(false);
+  });
+
+  it('applies the inactive rule: an order inactive before the FY or a client Inactive Date hides its items', async () => {
+    const ids = await service.getClientIdsInFY(2026);
+
+    expect(ids.has(String(e))).toBe(false);
+    expect(ids.has(String(f))).toBe(false);
+  });
+
+  it('reads the items that are not soft-deleted, resolving the client through the order', async () => {
+    await service.getClientIdsInFY(2026);
+
+    for (const model of [licenseModel, customizationModel, additionalServiceModel]) {
+      expect(model.collection.find).toHaveBeenCalledWith({ deleted: { $ne: true } });
+    }
+  });
+});
+
+describe('ClientService.getAllClients status and financial year together', () => {
+  it('ANDs both _id conditions, so a client must match the status and have activity in the FY', async () => {
+    const [a, b] = [oid(), oid()];
+    const countDocuments = jest.fn().mockResolvedValue(0);
+    const service = build({ client: { countDocuments } });
+    jest.spyOn(service, 'getInactiveClientIds').mockResolvedValue(new Set([String(a)]));
+    jest.spyOn(service, 'getClientIdsInFY').mockResolvedValue(new Set([String(a), String(b)]));
+
+    await service.getAllClients(1, 10, false, { status: 'active', financialYear: 2026 });
+    let query = countDocuments.mock.calls[0][0];
+    expect(query._id).toBeUndefined();
+    expect(query.$and).toEqual([{ _id: { $nin: [a] } }, { _id: { $in: [a, b] } }]);
+
+    countDocuments.mockClear();
+    await service.getAllClients(1, 10, false, { status: 'inactive', financialYear: 2026 });
+    query = countDocuments.mock.calls[0][0];
+    expect(query.$and).toEqual([{ _id: { $in: [a] } }, { _id: { $in: [a, b] } }]);
+  });
+});
+
 describe('ClientService.getAllClients financial year', () => {
   it('filters in the query, so paging and totals cover every client of the FY', async () => {
     const docs = Array.from({ length: 10 }, (_, i) => ({
@@ -219,12 +360,12 @@ describe('ClientService.getAllClients financial year', () => {
 
 describe('ClientService.deleteClient (item #4)', () => {
   const clientId = String(oid());
-  const setup = (orderCount: number) => {
+  const setup = (orderCount: number, listedOrders?: any[]) => {
     const clientModel = {
       findById: jest.fn().mockResolvedValue({
         _id: clientId,
         name: 'Acme',
-        orders: orderCount ? [oid()] : [],
+        orders: listedOrders ?? (orderCount ? [oid()] : []),
         is_parent_company: false,
       }),
       deleteById: jest.fn().mockResolvedValue(undefined),
@@ -250,7 +391,7 @@ describe('ClientService.deleteClient (item #4)', () => {
 
     await expect(service.deleteClient(clientId)).rejects.toMatchObject({ status: 400 });
     await expect(service.deleteClient(clientId)).rejects.toThrow(
-      /Mark its orders inactive, or set the client's Inactive Date/,
+      /This client still has 3 order\(s\)\. Delete those orders first, or set the client's Inactive Date \/ mark the orders inactive to keep their history\./,
     );
     expect(orderModel.deleteMany).not.toHaveBeenCalled();
     expect(amcModel.deleteMany).not.toHaveBeenCalled();
@@ -266,6 +407,18 @@ describe('ClientService.deleteClient (item #4)', () => {
     expect(query.deleted).toEqual({ $ne: true });
     expect(query.$or[0].client_id.$in.map(String)).toEqual([clientId, clientId]);
     expect(query.$or[1]._id.$in).toHaveLength(1);
+  });
+
+  it('hands the raw count ObjectIds when client.orders holds string ids', async () => {
+    const [o1, o2] = [oid(), oid()];
+    const { service, orderModel } = setup(2, [String(o1), String(o2), 'not-an-id']);
+
+    await service.deleteClient(clientId).catch(() => undefined);
+
+    const listed = orderModel.collection.countDocuments.mock.calls[0][0].$or[1]._id.$in;
+    expect(listed).toHaveLength(2); // the invalid id is dropped
+    expect(listed.every((id: any) => id instanceof Types.ObjectId)).toBe(true);
+    expect(listed.map(String)).toEqual([String(o1), String(o2)]);
   });
 
   it('still soft-deletes a client with no orders', async () => {
