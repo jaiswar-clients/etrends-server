@@ -155,3 +155,133 @@ describe('OrderService inactive date rule: AMC export', () => {
     expect(dataRows[0]).toContain(1000);
   });
 });
+
+describe('OrderService inactive date rule: outstanding payments', () => {
+  const acme = { _id: new Types.ObjectId(), name: 'Acme' };
+  const inactiveLog = [{ to: 'inactive', date: new Date('2023-09-15') }];
+  const term = (invoiceDate: string, amount: number) => ({
+    name: 'Term',
+    status: 'invoice',
+    invoice_date: invoiceDate, // stored as an ISO string
+    calculated_amount: amount,
+  });
+  const orderOf = (client: any, extra: Record<string, unknown>) => ({
+    _id: new Types.ObjectId(),
+    client_id: client,
+    products: [],
+    purchased_date: new Date('2023-04-01'),
+    status: 'active',
+    payment_terms: [],
+    ...extra,
+  });
+
+  const run = async (data: {
+    orders?: any[];
+    customizations?: any[];
+    amcs?: any[];
+  }) => {
+    const orderModel = {
+      find: jest.fn(() => ({
+        distinct: () => Promise.resolve([]),
+        sort: () => ({
+          populate: () => ({ lean: () => Promise.resolve(data.orders ?? []) }),
+        }),
+      })),
+    };
+    const itemModel = (items: any[]) => ({
+      find: jest.fn(() => ({
+        populate: () => ({ lean: () => Promise.resolve(items) }),
+      })),
+    });
+    const amcModel = itemModel(data.amcs ?? []);
+    const service = build({
+      order: orderModel,
+      customization: itemModel(data.customizations ?? []),
+      license: itemModel([]),
+      amc: amcModel,
+    });
+    const res = await service.getPendingPayments(1, 50, {});
+    return res.data.data.map((row: any) => [row.type, row.amount]);
+  };
+
+  it('keeps invoices dated before the order inactive date outstanding', async () => {
+    const rows = await run({
+      orders: [
+        orderOf(acme, {
+          status: 'inactive',
+          status_logs: inactiveLog,
+          payment_terms: [
+            term('2023-06-10T00:00:00.000Z', 1000),
+            term('2023-11-10T00:00:00.000Z', 2000),
+          ],
+        }),
+      ],
+    });
+
+    expect(rows).toEqual([['new_order', 1000]]);
+  });
+
+  it('drops invoices dated on or after the client Inactive Date', async () => {
+    const client = { ...acme, inactive_date: new Date('2023-08-01') };
+    const rows = await run({
+      orders: [
+        orderOf(client, {
+          payment_terms: [
+            term('2023-06-10T00:00:00.000Z', 500),
+            term('2023-09-10T00:00:00.000Z', 700),
+          ],
+        }),
+      ],
+    });
+
+    expect(rows).toEqual([['new_order', 500]]);
+  });
+
+  it('applies the rule to AMC payments and to customizations of an inactive order', async () => {
+    const inactiveOrder = {
+      _id: new Types.ObjectId(),
+      client_id: acme._id,
+      products: [],
+      status: 'inactive',
+      status_logs: inactiveLog,
+    };
+    const rows = await run({
+      orders: [orderOf(acme, { ...inactiveOrder })],
+      customizations: [
+        {
+          _id: new Types.ObjectId(),
+          order_id: inactiveOrder,
+          product_id: null,
+          cost: 900,
+          payment_terms: [
+            {
+              status: 'invoice',
+              invoice_date: new Date('2023-05-05'),
+              percentage_from_base_cost: 50,
+            },
+            {
+              status: 'invoice',
+              invoice_date: new Date('2023-12-05'),
+              percentage_from_base_cost: 50,
+            },
+          ],
+        },
+      ],
+      amcs: [
+        {
+          _id: new Types.ObjectId(),
+          client_id: acme,
+          order_id: inactiveOrder,
+          products: [],
+          payments: [
+            payment('2023-05-01', 'invoice', 300),
+            payment('2023-10-01', 'invoice', 400),
+          ],
+        },
+      ],
+    });
+
+    expect(rows.filter(([type]) => type === 'amc')).toEqual([['amc', 300]]);
+    expect(rows.filter(([type]) => type === 'customization')).toHaveLength(1);
+  });
+});

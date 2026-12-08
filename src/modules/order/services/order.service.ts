@@ -6750,10 +6750,9 @@ export class OrderService {
         ? [...statusSet, 'pending']
         : [...statusSet];
 
-      // Get active order IDs (for filtering AMCs and checking order status)
-      const activeOrders = await this.orderModel
-        .find({ status: ORDER_STATUS_ENUM.ACTIVE })
-        .distinct('_id');
+      // Ids of every existing order, inactive ones included. The AMC query is
+      // limited to these so AMCs of deleted orders stay out.
+      const orderIds = await this.orderModel.find({}).distinct('_id');
 
       // Helper to safely convert any date-like to ISO string
       const toISO = (val: any): string | null => {
@@ -6790,25 +6789,26 @@ export class OrderService {
         ? new Set(productObjectIds.map((id) => id.toString()))
         : null;
 
-      // Build base query for orders
-      const orderQuery: any = { status: ORDER_STATUS_ENUM.ACTIVE };
+      // Build base query for orders. Inactive orders are included: their
+      // rows dated before the inactive date stay outstanding (inactive-rule.ts).
+      const orderQuery: any = {};
       if (filters.clientId) {
         orderQuery.client_id = new Types.ObjectId(filters.clientId);
       }
 
-      // Fetch active orders with populations
+      // Fetch orders with populations
       const orders = await this.orderModel
         .find(orderQuery)
         .sort({ createdAt: -1 })
         .populate([
-          { path: 'client_id', select: 'name' },
+          { path: 'client_id', select: 'name inactive_date' },
           { path: 'products', select: 'short_name' },
         ])
         .lean();
 
       this.loggerService.log(
         JSON.stringify({
-          message: 'getPendingPayments: Active orders fetched',
+          message: 'getPendingPayments: Orders fetched',
           count: orders.length,
         }),
       );
@@ -6827,11 +6827,13 @@ export class OrderService {
           (p: any) => p._id?.toString(),
         ) || [];
         const orderId = order._id.toString();
+        const since = inactiveSince(order, client?.inactive_date);
         orderClientMap.set(orderId, {
           clientName,
           clientId: client?._id?.toString(),
           productNames,
           productIds,
+          since,
         });
 
         if (
@@ -6856,6 +6858,7 @@ export class OrderService {
             (!parsedEndDate || rowDate <= parsedEndDate);
 
           if (!dateInRange) continue;
+          if (isInactiveOn(since, rowDate)) continue;
 
           allRows.push({
             _id: `new_order_${orderId}_${i}`,
@@ -6890,7 +6893,11 @@ export class OrderService {
         ],
       };
       const standalonePopulate = [
-        { path: 'order_id', select: 'client_id products status purchased_date' },
+        {
+          path: 'order_id',
+          select:
+            'client_id products status status_logs cancelled_at purchased_date',
+        },
         { path: 'product_id', select: 'short_name' },
       ];
       const [customizations, licenses] = await Promise.all([
@@ -6915,7 +6922,7 @@ export class OrderService {
 
       for (const { type, item, base, purchaseDate } of standaloneItems) {
         const order = item.order_id as any;
-        if (!order || order.status !== ORDER_STATUS_ENUM.ACTIVE) continue;
+        if (!order) continue;
 
         const orderId = order._id.toString();
         if (filters.clientId && order.client_id?.toString() !== filters.clientId)
@@ -6929,6 +6936,7 @@ export class OrderService {
           continue;
 
         const existing = orderClientMap.get(orderId);
+        const since = existing ? existing.since : inactiveSince(order);
         const clientName = existing?.clientName || 'Unknown';
         const itemProductShortName = (item.product_id as any)?.short_name;
         const productNames = itemProductShortName
@@ -6952,6 +6960,7 @@ export class OrderService {
             (!parsedStartDate || rowDate >= parsedStartDate) &&
             (!parsedEndDate || rowDate <= parsedEndDate);
           if (!dateInRange) return;
+          if (isInactiveOn(since, rowDate)) return;
 
           allRows.push({
             _id: `${type}_${item._id}_${termIndex}`,
@@ -6976,7 +6985,7 @@ export class OrderService {
       // Process AMCs
       const amcQuery: any = {
         payments: { $exists: true, $not: { $size: 0 } },
-        order_id: { $in: activeOrders },
+        order_id: { $in: orderIds },
       };
       if (filters.clientId) {
         amcQuery.client_id = new Types.ObjectId(filters.clientId);
@@ -6985,8 +6994,11 @@ export class OrderService {
       const amcs = await this.amcModel
         .find(amcQuery)
         .populate([
-          { path: 'client_id', select: 'name' },
-          { path: 'order_id', select: 'products' },
+          { path: 'client_id', select: 'name inactive_date' },
+          {
+            path: 'order_id',
+            select: 'products status status_logs cancelled_at',
+          },
           { path: 'products', select: 'short_name' },
         ])
         .lean();
@@ -6998,6 +7010,7 @@ export class OrderService {
         const clientName = client?.name || 'Unknown';
         const order = amc.order_id as any;
         const orderId = order?._id?.toString();
+        const since = inactiveSince(order, client?.inactive_date);
         const amcProducts = (amc.products as any[])?.map(
           (p: any) => p.short_name,
         ) || [];
@@ -7024,6 +7037,7 @@ export class OrderService {
             (!parsedStartDate || rowDate >= parsedStartDate) &&
             (!parsedEndDate || rowDate <= parsedEndDate);
           if (!dateInRange) continue;
+          if (isInactiveOn(since, rowDate)) continue;
 
           allRows.push({
             _id: `amc_${amc._id}_${i}`,
