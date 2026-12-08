@@ -1,6 +1,8 @@
 import { Types } from 'mongoose';
+import * as ExcelJS from 'exceljs';
 import { OrderService } from './order.service';
 import { AMC_FILTER } from '@/common/types/enums/order.enum';
+import { orderActiveBeforeFilter } from '../utils/inactive-rule';
 
 const logger = { log: jest.fn(), warn: jest.fn(), error: jest.fn() };
 const build = (models: Record<string, any>) =>
@@ -120,7 +122,6 @@ describe('OrderService inactive date rule: AMC list', () => {
 
 describe('OrderService inactive date rule: AMC export', () => {
   it('exports only the payments dated before the order inactive date', async () => {
-    const ExcelJS = require('exceljs');
     const acme = { _id: new Types.ObjectId(), name: 'Acme' };
     const inactiveOrder = {
       _id: new Types.ObjectId(),
@@ -283,5 +284,157 @@ describe('OrderService inactive date rule: outstanding payments', () => {
 
     expect(rows.filter(([type]) => type === 'amc')).toEqual([['amc', 300]]);
     expect(rows.filter(([type]) => type === 'customization')).toHaveLength(1);
+  });
+});
+
+describe('OrderService inactive date rule: Purchases filter', () => {
+  const start = new Date('2026-04-01T00:00:00.000Z');
+  const end = new Date('2027-03-31T18:29:59.000Z');
+  const ids = {
+    purchased: new Types.ObjectId(),
+    invoiced: new Types.ObjectId(),
+    amcPeriod: new Types.ObjectId(),
+    subItem: new Types.ObjectId(),
+  };
+  const inactiveClient = new Types.ObjectId();
+
+  const raw = (pick: (q: any) => any[]) => ({
+    collection: {
+      find: jest.fn((q: any) => ({
+        project: () => ({ toArray: () => Promise.resolve(pick(q)) }),
+      })),
+    },
+  });
+  const setup = () => {
+    // order.collection.find is asked twice: purchased_date, then payment terms
+    const order = raw((q) =>
+      q.purchased_date ? [{ _id: ids.purchased }] : [{ _id: ids.invoiced }],
+    );
+    const customization = raw(() => [{ order_id: String(ids.subItem) }]);
+    const empty = raw(() => []);
+    const amc = {
+      find: jest.fn(() => ({
+        select: () => ({
+          lean: () => Promise.resolve([{ order_id: ids.amcPeriod }]),
+        }),
+      })),
+    };
+    const client = {
+      find: jest.fn(() => ({
+        select: () => ({
+          lean: () => Promise.resolve([{ _id: inactiveClient }]),
+        }),
+      })),
+    };
+    const service = build({
+      order,
+      customization,
+      license: empty,
+      additionalService: empty,
+      amc,
+      client,
+    });
+    return { service, order, amc, client };
+  };
+  const filterFor = (service: OrderService, filters: any) =>
+    (service as any).buildOrderFilterQuery(filters, 'test');
+
+  it('an FY matches orders purchased, invoiced, with an AMC period or with a sub-item in it', async () => {
+    const { service } = setup();
+
+    const { filterQuery } = await filterFor(service, {
+      startDate: start,
+      endDate: end,
+    });
+
+    expect(filterQuery._id.$in.map(String).sort()).toEqual(
+      Object.values(ids).map(String).sort(),
+    );
+  });
+
+  const amcOverlapQuery = {
+    $or: [
+      { start_date: { $gte: start, $lte: end } },
+      {
+        payments: {
+          $elemMatch: { from_date: { $lte: end }, to_date: { $gte: start } },
+        },
+      },
+    ],
+  };
+
+  it('matches an AMC only when one payment period overlaps the FY', async () => {
+    const { service, amc } = setup();
+
+    await filterFor(service, { startDate: start, endDate: end });
+
+    expect(amc.find).toHaveBeenCalledWith(amcOverlapQuery);
+  });
+
+  it('matches a payment term invoiced in the FY by its stored ISO string (or a Date)', async () => {
+    const { service, order } = setup();
+
+    await filterFor(service, { startDate: start, endDate: end });
+
+    expect(order.collection.find).toHaveBeenCalledWith({
+      $or: [
+        {
+          payment_terms: {
+            $elemMatch: {
+              invoice_date: {
+                $gte: start.toISOString(),
+                $lte: end.toISOString(),
+              },
+            },
+          },
+        },
+        {
+          payment_terms: {
+            $elemMatch: { invoice_date: { $gte: start, $lte: end } },
+          },
+        },
+      ],
+    });
+  });
+
+  it('the AMC type uses the same overlap rule', async () => {
+    const { service, amc } = setup();
+
+    const { filterQuery } = await filterFor(service, {
+      startDate: start,
+      endDate: end,
+      types: 'amc',
+    });
+
+    expect(amc.find).toHaveBeenCalledWith(amcOverlapQuery);
+    expect(filterQuery.$or).toEqual([{ _id: { $in: [ids.amcPeriod] } }]);
+  });
+
+  it('hides orders and clients that went inactive before the FY starts', async () => {
+    const { service } = setup();
+
+    const { filterQuery } = await filterFor(service, {
+      startDate: start,
+      endDate: end,
+    });
+
+    expect(filterQuery.$and).toEqual([
+      orderActiveBeforeFilter(start),
+      { client_id: { $nin: [String(inactiveClient), inactiveClient] } },
+    ]);
+  });
+
+  it('applies no inactive filter to All Years, or when cancelled orders are requested', async () => {
+    const { service } = setup();
+
+    const allYears = await filterFor(service, {});
+    const withCancelled = await filterFor(service, {
+      startDate: start,
+      endDate: end,
+      includeCancelled: true,
+    });
+
+    expect(allYears.filterQuery.$and).toBeUndefined();
+    expect(withCancelled.filterQuery.$and).toBeUndefined();
   });
 });

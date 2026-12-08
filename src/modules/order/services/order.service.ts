@@ -56,7 +56,11 @@ import {
 import { isSameDay } from 'date-fns';
 import * as ExcelJS from 'exceljs';
 import { toAmcStartDate } from '../utils/amc-start-date';
-import { inactiveSince, isInactiveOn } from '../utils/inactive-rule';
+import {
+  inactiveSince,
+  isInactiveOn,
+  orderActiveBeforeFilter,
+} from '../utils/inactive-rule';
 import { withFileKeys } from '@/utils/file-key';
 
 /** AMC payment fields that hold an uploaded file. */
@@ -1557,30 +1561,11 @@ export class OrderService {
       }
 
       if (typeValues.includes('amc')) {
-        const subItemDateQuery = this.buildDateRangeQuery(
-          parsedStartDate,
-          parsedEndDate,
-        );
-        if (Object.keys(subItemDateQuery).length > 0) {
-          const amcs = await this.amcModel
-            .find({
-              $or: [
-                { start_date: subItemDateQuery },
-                {
-                  'payments.from_date': {
-                    $lte: subItemDateQuery.$lte ?? new Date('2099-12-31'),
-                  },
-                  'payments.to_date': {
-                    $gte: subItemDateQuery.$gte ?? new Date('1970-01-01'),
-                  },
-                },
-              ],
-            })
-            .select('order_id')
-            .lean<{ order_id: Types.ObjectId }[]>();
-          amcOrderIds = [...new Set(amcs.map((a) => String(a.order_id)))]
-            .filter((id) => Types.ObjectId.isValid(id))
-            .map((id) => new Types.ObjectId(id));
+        if (parsedStartDate || parsedEndDate) {
+          amcOrderIds = await this.getOrderIdsByAmcPeriodRange(
+            parsedStartDate,
+            parsedEndDate,
+          );
         }
       }
 
@@ -1665,38 +1650,39 @@ export class OrderService {
         }
       }
     } else if (parsedStartDate || parsedEndDate) {
-      // No types filter: include orders whose main purchase OR any sub-item
-      // (customization/license/additional service) falls in the FY.
-      const orderDateQuery: any = {};
-      if (parsedStartDate && parsedEndDate) {
-        orderDateQuery.$gte = parsedStartDate;
-        orderDateQuery.$lte = parsedEndDate;
-      } else if (parsedStartDate) {
-        orderDateQuery.$gte = parsedStartDate;
-      } else if (parsedEndDate) {
-        orderDateQuery.$lte = parsedEndDate;
-      }
+      // No types filter: an order is in the range when its purchase, a sub-item
+      // (customization / license / additional service), a payment term invoice
+      // or an AMC payment period falls in it. (An old client with only AMC
+      // renewals or invoices in the FY must still show.)
+      const orderDateQuery = this.buildDateRangeQuery(
+        parsedStartDate,
+        parsedEndDate,
+      );
 
-      const [ordersInRange, subItemOrderIds] = await Promise.all([
-        this.orderModel.collection
-          .find({ purchased_date: orderDateQuery })
-          .project({ _id: 1 })
-          .toArray(),
-        this.getOrderIdsBySubItemDateRange(parsedStartDate, parsedEndDate),
-      ]);
+      const [ordersInRange, subItemOrderIds, termOrderIds, amcOrderIds] =
+        await Promise.all([
+          this.orderModel.collection
+            .find({ purchased_date: orderDateQuery })
+            .project({ _id: 1 })
+            .toArray(),
+          this.getOrderIdsBySubItemDateRange(parsedStartDate, parsedEndDate),
+          this.getOrderIdsByPaymentTermDateRange(
+            parsedStartDate,
+            parsedEndDate,
+          ),
+          this.getOrderIdsByAmcPeriodRange(parsedStartDate, parsedEndDate),
+        ]);
 
       const matchingOrderIdStrings = new Set<string>(
         ordersInRange.map((o) => o._id.toString()),
       );
-      subItemOrderIds.customizationOrderIds.forEach((id) =>
-        matchingOrderIdStrings.add(id.toString()),
-      );
-      subItemOrderIds.licenseOrderIds.forEach((id) =>
-        matchingOrderIdStrings.add(id.toString()),
-      );
-      subItemOrderIds.additionalServiceOrderIds.forEach((id) =>
-        matchingOrderIdStrings.add(id.toString()),
-      );
+      [
+        ...subItemOrderIds.customizationOrderIds,
+        ...subItemOrderIds.licenseOrderIds,
+        ...subItemOrderIds.additionalServiceOrderIds,
+        ...termOrderIds,
+        ...amcOrderIds,
+      ].forEach((id) => matchingOrderIdStrings.add(id.toString()));
 
       if (matchingOrderIdStrings.size === 0) {
         filterQuery._id = { $in: [] };
@@ -1721,12 +1707,18 @@ export class OrderService {
       }
     }
 
-    // 7. Filter by includeCancelled
-    if (!filters.includeCancelled) {
+    // 7. Orders and clients that went inactive (or were cancelled) before the
+    // range starts have no data in it; ones inactive later still show for
+    // the earlier periods. All Years has no start, so nothing is hidden there.
+    // includeCancelled shows everything regardless.
+    if (!filters.includeCancelled && parsedStartDate) {
       filterQuery.$and = filterQuery.$and || [];
-      filterQuery.$and.push({
-        $or: [{ cancelled_at: { $exists: false } }, { cancelled_at: null }],
-      });
+      filterQuery.$and.push(orderActiveBeforeFilter(parsedStartDate));
+      const inactiveClientIds =
+        await this.getClientIdsInactiveBefore(parsedStartDate);
+      if (inactiveClientIds.length > 0) {
+        filterQuery.$and.push({ client_id: { $nin: inactiveClientIds } });
+      }
     }
 
     // 8. Filter by Payment Status
@@ -1887,6 +1879,71 @@ export class OrderService {
       licenseOrderIds: toObjectIds(licenses),
       additionalServiceOrderIds: toObjectIds(additionalServices),
     };
+  }
+
+  /** Orders with a payment term invoiced in the range. invoice_date is stored as an ISO string, so match the string bounds (and Dates, in case any row holds one). */
+  private async getOrderIdsByPaymentTermDateRange(
+    startDate?: Date,
+    endDate?: Date,
+  ): Promise<Types.ObjectId[]> {
+    if (!startDate && !endDate) return [];
+    const asString: any = {};
+    const asDate: any = {};
+    if (startDate) {
+      asString.$gte = startDate.toISOString();
+      asDate.$gte = startDate;
+    }
+    if (endDate) {
+      asString.$lte = endDate.toISOString();
+      asDate.$lte = endDate;
+    }
+    const orders = await this.orderModel.collection
+      .find({
+        $or: [
+          { payment_terms: { $elemMatch: { invoice_date: asString } } },
+          { payment_terms: { $elemMatch: { invoice_date: asDate } } },
+        ],
+      })
+      .project({ _id: 1 })
+      .toArray();
+    return orders.map((o) => o._id as Types.ObjectId);
+  }
+
+  /** Orders whose AMC has one payment period overlapping the range, or whose AMC start date is in it. */
+  private async getOrderIdsByAmcPeriodRange(
+    startDate?: Date,
+    endDate?: Date,
+  ): Promise<Types.ObjectId[]> {
+    const dateRange = this.buildDateRangeQuery(startDate, endDate);
+    if (Object.keys(dateRange).length === 0) return [];
+
+    const overlap: any = {};
+    if (endDate) overlap.from_date = { $lte: endDate };
+    if (startDate) overlap.to_date = { $gte: startDate };
+
+    const amcs = await this.amcModel
+      .find({
+        $or: [
+          { start_date: dateRange },
+          { payments: { $elemMatch: overlap } },
+        ],
+      })
+      .select('order_id')
+      .lean<{ order_id: Types.ObjectId }[]>();
+    return [...new Set(amcs.map((a) => String(a.order_id)))]
+      .filter((id) => Types.ObjectId.isValid(id))
+      .map((id) => new Types.ObjectId(id));
+  }
+
+  /** Clients whose Inactive Date is on or before "start" (both id forms: orders store client_id as a string). */
+  private async getClientIdsInactiveBefore(
+    start: Date,
+  ): Promise<Array<string | Types.ObjectId>> {
+    const clients = await this.clientModel
+      .find({ inactive_date: { $lte: start } })
+      .select('_id')
+      .lean<{ _id: Types.ObjectId }[]>();
+    return clients.flatMap((c) => [String(c._id), c._id]);
   }
 
   private toPlainSubItem(doc: any): any {
