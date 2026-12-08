@@ -60,12 +60,13 @@ describe('AMC schedule: "Review and Add Payments" (getAmcReviewByOrderId)', () =
     ]);
   });
 
-  it('customizations, licences and additional services raise the cost and the AMC amount from the cycle that starts on or after their purchase', async () => {
-    // Rule: each add-on contributes its OWN AMC amount (not the order percentage applied again)
+  it('customizations, licences and additional services raise the cost and the AMC amount from the cycle that starts on or after their purchase, the purchase day itself included', async () => {
+    // Rule: each add-on contributes its OWN AMC amount (not the order percentage applied again).
+    // Every add-on is bought on the first day of a cycle, so "on" counts from that very cycle.
     const { order } = await seed();
     const customization = await h.fx.customization(order, {
       cost: 100_000,
-      purchased_date: ist('2025-06-01'),
+      purchased_date: ist('2026-04-01'),
       amc_rate: { percentage: 20, amount: 20_000 },
     });
     const licence = await h.fx.license(order, {
@@ -78,16 +79,11 @@ describe('AMC schedule: "Review and Add Payments" (getAmcReviewByOrderId)', () =
       date: { start: ist('2026-04-01'), end: ist('2026-04-30') },
       amc_rate: { percentage: 20, amount: 6_000 },
     });
-    await h.models.order.updateOne(
-      { _id: order._id },
-      {
-        $set: {
-          customizations: [customization._id],
-          licenses: [licence._id],
-          additional_services: [service._id],
-        },
-      },
-    );
+    await h.fx.attachAddOns(order, {
+      customizations: [customization],
+      licenses: [licence],
+      additional_services: [service],
+    });
 
     expect(
       shape(await review(order)).map(([from, , , , amount, total]) => [
@@ -98,7 +94,43 @@ describe('AMC schedule: "Review and Add Payments" (getAmcReviewByOrderId)', () =
     ).toEqual([
       [day('2024-04-01'), 200_000, 1_000_000], // before every purchase
       [day('2025-04-01'), 204_000, 1_020_000], // + licence (2 x 10,000, bought 1 Apr 2025)
-      [day('2026-04-01'), 230_000, 1_150_000], // + customization 100,000 + service 30,000
+      [day('2026-04-01'), 230_000, 1_150_000], // + customization 100,000 + service 30,000, both bought 1 Apr 2026
+    ]);
+  });
+
+  it('an add-on bought in the middle of a cycle is first counted in the next cycle', async () => {
+    const { order } = await seed();
+    const customization = await h.fx.customization(order, {
+      cost: 100_000,
+      purchased_date: ist('2025-06-01'),
+      amc_rate: { percentage: 20, amount: 20_000 },
+    });
+    const licence = await h.fx.license(order, {
+      total_license: 2,
+      purchase_date: ist('2025-06-01'),
+      amc_rate: { percentage: 20, amount: 4_000 },
+    });
+    const service = await h.fx.additionalService(order, {
+      cost: 30_000,
+      date: { start: ist('2025-06-01'), end: ist('2025-06-30') },
+      amc_rate: { percentage: 20, amount: 6_000 },
+    });
+    await h.fx.attachAddOns(order, {
+      customizations: [customization],
+      licenses: [licence],
+      additional_services: [service],
+    });
+
+    expect(
+      shape(await review(order)).map(([from, , , , amount, total]) => [
+        from,
+        amount,
+        total,
+      ]),
+    ).toEqual([
+      [day('2024-04-01'), 200_000, 1_000_000],
+      [day('2025-04-01'), 200_000, 1_000_000], // bought 1 Jun 2025: not in the cycle that began 1 Apr 2025
+      [day('2026-04-01'), 230_000, 1_150_000], // all three from the next cycle
     ]);
   });
 
@@ -128,7 +160,8 @@ describe('AMC schedule: "Review and Add Payments" (getAmcReviewByOrderId)', () =
         { from: 'inactive', to: 'active', date: ist('2026-04-01') },
       ],
     });
-    // 2025-26 is inactive; the cycles before and after stay (they touch the edges)
+    // 2025-26 lies completely inside the inactive period and is left out; the cycles
+    // before and after only touch its first and last day (no overlap), so they stay
     expect(
       (await review(order)).map((p: any) => [p.from_date, p.is_inactive]),
     ).toEqual([
@@ -165,8 +198,7 @@ describe('AMC schedule: creating payments up to a year (createAmcPaymentsTillYea
     const amc = await h.fx.amc(client, order, payments);
     return { client, order, amc };
   };
-  const stored = async (amc: any) =>
-    (await h.fx.raw(h.models.amc, amc._id)).payments;
+  const stored = (amc: any) => h.fx.storedPayments(amc);
 
   it('the first AMC of an order (no payments yet) gets its opening schedule, then every year up to the requested one', async () => {
     const { amc } = await seedAmc();
@@ -228,24 +260,41 @@ describe('AMC schedule: creating payments up to a year (createAmcPaymentsTillYea
     expect(await stored(amc)).toHaveLength(3);
   });
 
-  it('new payments carry the order total: base cost plus customizations and licences', async () => {
+  // Current behaviour, pending a product decision: createAmcPaymentsTillYear recomputes the amount from the order % and ignores additional services, while the daily job and Review add each add-on's own AMC amount.
+  it('new payments are the order % of base cost + customizations + licences; the add-ons own AMC amounts and the additional services are ignored (current behaviour)', async () => {
     const { order, amc } = await seedAmc([
       h.fx.amcPayment('2025-04-01', '2026-04-01', 'paid', 200_000),
     ]);
-    const customization = await h.fx.customization(order, { cost: 100_000 });
-    const licence = await h.fx.license(order, { total_license: 2 }); // 2 x 10,000
-    await h.models.order.updateOne(
-      { _id: order._id },
-      {
-        $set: { customizations: [customization._id], licenses: [licence._id] },
-      },
-    );
+    const customization = await h.fx.customization(order, {
+      cost: 100_000,
+      amc_rate: { percentage: 15, amount: 15_000 },
+    });
+    const licence = await h.fx.license(order, {
+      total_license: 2, // 2 x 10,000
+      amc_rate: { percentage: 15, amount: 3_000 },
+    });
+    const service = await h.fx.additionalService(order, {
+      cost: 30_000,
+      amc_rate: { percentage: 20, amount: 6_000 },
+    });
+    await h.fx.attachAddOns(order, {
+      customizations: [customization],
+      licenses: [licence],
+      additional_services: [service],
+    });
 
     await h.orderService.createAmcPaymentsTillYear(String(amc._id), 2027);
 
     const payments = await stored(amc);
     expect(payments).toHaveLength(2);
-    expect(payments[1].total_cost).toBe(1_120_000);
+    expect(payments[1]).toMatchObject({
+      status: 'to_be_created',
+      amc_rate_applied: 20,
+      total_cost: 1_120_000, // 1,000,000 + 100,000 + 2 x 10,000; the 30,000 service is left out
+      amc_rate_amount: 224_000, // 20% of 1,120,000 (the daily job would give 200,000 + 15,000 + 3,000 + 6,000)
+    });
+    const doc = await h.fx.raw(h.models.amc, amc._id);
+    expect([doc.amount, doc.total_cost]).toEqual([224_000, 1_120_000]);
   });
 
   it('refuses an invalid year, an unknown AMC and an order without a real AMC start date', async () => {

@@ -148,6 +148,15 @@ describe('Outstanding Payments (OrderService.getPendingPayments)', () => {
       invoice_date: istIso('2026-05-10'),
       row_date: istIso('2026-05-10'),
     });
+    // an AMC row shows its invoice date, but is placed by the day the period starts
+    expect(data.find((r: any) => r.type === 'amc')).toMatchObject({
+      client_name: 'Alpha Pharma',
+      product_names: ['LARS'],
+      amount: 40_000,
+      status: 'invoice',
+      invoice_date: istIso('2026-05-28'),
+      row_date: istIso('2026-05-01'),
+    });
   });
 
   it('a client filter finds the orders of a client whose client_id is stored as a string (and as an ObjectId)', async () => {
@@ -222,6 +231,42 @@ describe('Outstanding Payments (OrderService.getPendingPayments)', () => {
       200_000 + 45_000 + 40_000 + 120_000 + 20_000,
     );
     expect(data.some((r: any) => r.order_id === String(w.a3._id))).toBe(false);
+  });
+
+  it('the Inactive Date of the client also removes its customization and AMC rows dated on or after it', async () => {
+    await h.models.client.updateOne(
+      { _id: w.alpha._id },
+      { $set: { inactive_date: ist('2026-04-15') } },
+    );
+    const { data, total_amount } = await list();
+    // Every Alpha row is dated after 15 April: the orders (10 May, 6 Jun, 15 Jul),
+    // the customization advance (25 May) and the AMC period (1 May). Beta is untouched.
+    expect(total_amount).toMatchObject({
+      total: 120_000 + 20_000,
+      new_order: 120_000,
+      customization: 0,
+      auditor_licence: 20_000,
+      amc: 0,
+    });
+    expect(new Set(data.map((r: any) => r.client_name))).toEqual(
+      new Set(['Beta Logistics']),
+    );
+  });
+
+  it('a date range is placed on the invoice date of a new-order row, not on the PO date of the order', async () => {
+    // Alpha O-A1: ordered (PO) on 2 May, "25% advance" invoiced on 10 May
+    const { data, total_amount } = await list({
+      startDate: ist('2026-05-05'),
+      endDate: ist('2026-05-12'),
+    });
+    expect(amounts(data)).toEqual([200_000]);
+    expect(total_amount.total).toBe(200_000);
+    expect(data[0]).toMatchObject({
+      type: 'new_order',
+      invoice_number: 'INV-1',
+      invoice_date: istIso('2026-05-10'),
+      row_date: istIso('2026-05-10'),
+    });
   });
 
   it('a date range is applied to the invoice date, with the PO date for undated rows; types can be narrowed', async () => {

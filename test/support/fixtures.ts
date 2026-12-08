@@ -182,6 +182,30 @@ export const makeFixtures = (m: HarnessModels) => {
   const raw = (model: { collection: any }, id: unknown) =>
     model.collection.findOne({ _id: toObjectId(id) });
 
+  /** The payments of an AMC as stored (raw read: no Mongoose casting, nothing populated). */
+  const storedPayments = async (ownerAmc: Doc): Promise<any[]> =>
+    (await raw(m.amc, ownerAmc._id)).payments;
+
+  /**
+   * Lists add-ons on an order the way the app does: Order.customizations /
+   * licenses / additional_services hold their ids. Only the lists you pass
+   * are written.
+   */
+  const attachAddOns = async (
+    ord: Doc,
+    addOns: {
+      customizations?: Doc[];
+      licenses?: Doc[];
+      additional_services?: Doc[];
+    },
+  ): Promise<void> => {
+    const lists: Record<string, unknown[]> = {};
+    for (const [key, docs] of Object.entries(addOns)) {
+      if (docs) lists[key] = docs.map((doc) => doc._id);
+    }
+    await m.order.updateOne({ _id: ord._id }, { $set: lists });
+  };
+
   /**
    * Soft delete exactly as mongoose-delete stores it. Throws when no document
    * has that id, so a typo cannot leave a test passing against an untouched row.
@@ -211,6 +235,8 @@ export const makeFixtures = (m: HarnessModels) => {
     license,
     additionalService,
     raw,
+    storedPayments,
+    attachAddOns,
     softDelete,
   };
 };

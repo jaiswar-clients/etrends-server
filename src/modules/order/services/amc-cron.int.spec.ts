@@ -1,5 +1,5 @@
 import { useHarness } from '@test/support/harness';
-import { eventually, freezeToday, ist } from '@test/support/dates';
+import { freezeToday, ist } from '@test/support/dates';
 
 // The job (OrderService.updateAMCPayments, every 2 hours) adds the next AMC
 // payment once the last one has ended. "Today" is 9 Dec 2026.
@@ -17,13 +17,7 @@ describe('AMC payments job (OrderService.updateAMCPayments)', () => {
     const amc = await h.fx.amc(client, order, payments);
     return { client, order, amc };
   };
-  const payments = async (amc: any) =>
-    (await h.fx.raw(h.models.amc, amc._id)).payments;
-  const waitForCount = (amc: any, count: number) =>
-    eventually(
-      () => payments(amc),
-      (rows) => rows.length >= count,
-    );
+  const payments = (amc: any) => h.fx.storedPayments(amc);
 
   it('adds the next cycle once the last payment has ended: total cost and AMC amount include every add-on', async () => {
     // Rule: AMC amount = order AMC % of the base cost + the own AMC amount of each add-on
@@ -42,16 +36,11 @@ describe('AMC payments job (OrderService.updateAMCPayments)', () => {
       cost: 30_000,
       amc_rate: { percentage: 20, amount: 6_000 },
     });
-    await h.models.order.updateOne(
-      { _id: order._id },
-      {
-        $set: {
-          customizations: [customization._id],
-          licenses: [licence._id],
-          additional_services: [service._id],
-        },
-      },
-    );
+    await h.fx.attachAddOns(order, {
+      customizations: [customization],
+      licenses: [licence],
+      additional_services: [service],
+    });
 
     const result = await h.orderService.updateAMCPayments();
 
@@ -62,7 +51,8 @@ describe('AMC payments job (OrderService.updateAMCPayments)', () => {
       errors: 0,
       newPaymentsAdded: 1,
     });
-    const rows = await waitForCount(amc, 2);
+    const rows = await payments(amc);
+    expect(rows).toHaveLength(2);
     expect(rows[1]).toMatchObject({
       from_date: ist('2026-04-01'),
       to_date: ist('2027-04-01'),
@@ -110,7 +100,8 @@ describe('AMC payments job (OrderService.updateAMCPayments)', () => {
       { amc_frequency_in_months: 3 },
     );
     await h.orderService.updateAMCPayments();
-    const rows = await waitForCount(amc, 2);
+    const rows = await payments(amc);
+    expect(rows).toHaveLength(2);
     expect([rows[1].from_date, rows[1].to_date]).toEqual([
       ist('2026-09-01'),
       ist('2026-12-01'),
@@ -137,7 +128,8 @@ describe('AMC payments job (OrderService.updateAMCPayments)', () => {
     const result = await h.orderService.updateAMCPayments();
 
     expect(result).toMatchObject({ updated: 2, newPaymentsAdded: 2 });
-    const rows = await waitForCount(amc, 4);
+    const rows = await payments(amc);
+    expect(rows).toHaveLength(4);
     expect(rows.map((p: any) => p.from_date)).toEqual([
       ist('2025-04-01'),
       ist('2026-04-01'),
@@ -164,14 +156,50 @@ describe('AMC payments job (OrderService.updateAMCPayments)', () => {
     expect(await payments(amc)).toHaveLength(1);
   });
 
+  it('an agreement that has expired does not stop the AMC: once the last payment has ended the next cycle is added as usual', async () => {
+    // Agreement ended 31 Mar 2026, the last payment ended 1 Apr 2026: the agreement
+    // needs no more cycles (its end year is not after the last payment's), so the
+    // normal "last payment has ended" rule applies.
+    const { amc } = await seed(
+      [h.fx.amcPayment('2025-04-01', '2026-04-01', 'paid', 200_000)],
+      {
+        agreements: [
+          {
+            start: ist('2025-04-01'),
+            end: ist('2026-03-31'),
+            document: 'k___agreement.pdf',
+          },
+        ],
+      },
+    );
+
+    const result = await h.orderService.updateAMCPayments();
+
+    expect(result).toMatchObject({
+      processed: 1,
+      updated: 1,
+      skipped: 0,
+      errors: 0,
+      newPaymentsAdded: 1,
+    });
+    const rows = await payments(amc);
+    expect(rows).toHaveLength(2);
+    expect(rows[1]).toMatchObject({
+      from_date: ist('2026-04-01'),
+      to_date: ist('2027-04-01'),
+      status: 'to_be_created',
+    });
+  });
+
   it('an AMC that is several cycles behind catches up one cycle per run, without gaps or duplicates', async () => {
     const { amc } = await seed([
       h.fx.amcPayment('2023-04-01', '2024-04-01', 'paid', 200_000),
     ]);
     await h.orderService.updateAMCPayments();
-    await waitForCount(amc, 2);
+    expect(await payments(amc)).toHaveLength(2);
     await h.orderService.updateAMCPayments();
-    const rows = await waitForCount(amc, 3);
+    const rows = await payments(amc);
+    expect(rows).toHaveLength(3);
     expect(rows.map((p: any) => [p.from_date, p.to_date])).toEqual([
       [ist('2023-04-01'), ist('2024-04-01')],
       [ist('2024-04-01'), ist('2025-04-01')],
@@ -199,6 +227,33 @@ describe('AMC payments job (OrderService.updateAMCPayments)', () => {
     try {
       await h.orderService.updateAMCPayments();
       expect(finished).toBe(true);
+    } finally {
+      spy.mockRestore(); // the service is shared by the whole file
+    }
+  });
+
+  it('counts a payment that could not be written as an error, logs it and reports nothing as added', async () => {
+    h.allowErrors();
+    const { amc } = await seed([
+      h.fx.amcPayment('2025-04-01', '2026-04-01', 'paid', 200_000),
+    ]);
+    const spy = jest
+      .spyOn(h.orderService as any, 'createNewPayment')
+      .mockRejectedValue(new Error('db down'));
+
+    try {
+      const result = await h.orderService.updateAMCPayments();
+
+      expect(result).toMatchObject({
+        processed: 1,
+        updated: 0,
+        skipped: 0,
+        errors: 1,
+        newPaymentsAdded: 0,
+      });
+      expect(h.logger.error).toHaveBeenCalledTimes(1);
+      expect(String(h.logger.error.mock.calls[0][0])).toContain('db down');
+      expect(await payments(amc)).toHaveLength(1);
     } finally {
       spy.mockRestore(); // the service is shared by the whole file
     }
