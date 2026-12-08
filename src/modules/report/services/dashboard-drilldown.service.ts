@@ -665,56 +665,21 @@ export class DashboardDrilldownService {
   // Client tables
   // ---------------------------------------------------------------------------
 
-  /** Per-client rows behind the Client Health card: active = activity in the FY (same rules as getClientHealthMetrics). */
+  /** Per-client rows behind the Client Health card: the card's own definition (RevenueCalculatorService.getClientActivity). */
   private async clientHealthTable(
     fiscalYear: number,
     title: string,
     fyLabel: string,
   ): Promise<IDrilldownResponse> {
-    const { start, end } =
-      this.revenueCalculatorService.getFiscalYearRange(fiscalYear);
-
-    const [clients, orders, amcs] = await Promise.all([
-      this.clientModel
-        .find({ deleted: { $ne: true } })
-        .select('name industry')
-        .lean(),
-      this.orderModel
-        .find({
-          'payment_terms.invoice_date': {
-            $gte: start.toISOString(),
-            $lte: end.toISOString(),
-          },
-          deleted: { $ne: true },
-        })
-        .select('client_id')
-        .lean(),
-      (this.amcModel as any)
-        .findWithDeleted()
-        .populate({ path: 'order_id', model: 'Order' })
-        .lean(),
-    ]);
-
-    // Active = an order with a payment term invoiced in the FY, or a non-proforma AMC payment in the FY
-    const active = new Set<string>(
-      (orders as any[]).map((o) => String(o.client_id)),
-    );
-    for (const amc of amcs as any[]) {
-      if (amc.order_id?.status === 'inactive') continue;
-      const inFY = (amc.payments || []).some((p: any) => {
-        if (p.status === PAYMENT_STATUS_ENUM.PROFORMA) return false;
-        const placed = this.revenueCalculatorService.amcRowDate(p);
-        return !!placed && placed.date >= start && placed.date <= end;
-      });
-      if (inFY) active.add(String(amc.client_id));
-    }
+    const { clients, activeIds } =
+      await this.revenueCalculatorService.getClientActivity(fiscalYear);
 
     const rows = (clients as any[])
       .map((c) => ({
         _ref: { kind: 'client', id: String(c._id) } as IRowRef,
         clientName: c.name,
         industry: c.industry || '',
-        activity: active.has(String(c._id)) ? 'Active' : 'Inactive',
+        activity: activeIds.has(String(c._id)) ? 'Active' : 'Inactive',
       }))
       .sort(
         (x, y) =>
@@ -725,7 +690,7 @@ export class DashboardDrilldownService {
     return {
       card: 'client-health',
       title,
-      subtitle: `${fyLabel} · Active = order term invoiced or AMC payment in the FY`,
+      subtitle: `${fyLabel} · Active = order term invoiced or AMC payment in the FY, dated before the client's inactive date`,
       filterKeys: ['activity'],
       columns: [
         { key: 'clientName', label: 'Client', type: 'text' },
