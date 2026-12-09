@@ -178,10 +178,414 @@ describe('Licences, customizations and additional services (OrderService)', () =
     ).toMatchObject({ percentage: 10, amount: 3_000 });
   });
 
-  it('an add-on sent without an AMC percentage adds its cost to the AMC total and nothing to the AMC amount', async () => {
-    // Rule: the AMC percentage of a line item defaults to 0
-    const { product, order, amc } = await seed();
+  // Client rule 2026-12-09: an add-on without an AMC rate of its own (percentage
+  // missing, null or 0) uses the AMC rate of its ORDER (20% in the seed).
+  describe('AMC rate of an add-on: its own positive percentage, else the order rate', () => {
+    // How each kind of add-on is added; cost 10,000 -> 2,000 at the order rate of 20%.
+    const kinds = [
+      {
+        kind: 'licence',
+        model: () => h.models.license,
+        add: (product: any, order: any, amc_percentage?: number | null) =>
+          h.orderService.addLicense(String(order._id), {
+            product_id: String(product._id),
+            cost_per_license: 2_500,
+            total_license: 4,
+            purchase_date: istIso('2026-09-01'),
+            ...(amc_percentage === undefined ? {} : { amc_percentage }),
+          } as any),
+      },
+      {
+        kind: 'customization',
+        model: () => h.models.customization,
+        add: (product: any, order: any, amc_percentage?: number | null) =>
+          h.orderService.addCustomization(String(order._id), {
+            product_id: String(product._id),
+            cost: 10_000,
+            modules: [],
+            title: 'Report pack',
+            type: 'report',
+            purchased_date: istIso('2026-09-01'),
+            ...(amc_percentage === undefined ? {} : { amc_percentage }),
+          } as any),
+      },
+      {
+        kind: 'additional service',
+        model: () => h.models.additionalService,
+        add: (product: any, order: any, amc_percentage?: number | null) =>
+          h.orderService.addAdditionalService(String(order._id), {
+            product_id: String(product._id),
+            name: 'Training',
+            date: { start: istIso('2026-11-01'), end: istIso('2026-11-05') },
+            cost: 10_000,
+            payment_status: 'to_be_created',
+            ...(amc_percentage === undefined ? {} : { amc_percentage }),
+          } as any),
+      },
+    ];
 
+    it.each(kinds)(
+      'the $kind with a positive AMC percentage uses it as given, not the order rate',
+      async ({ add, model }) => {
+        const { product, order, amc } = await seed();
+
+        const item = await add(product, order, 5);
+
+        expect((await h.fx.raw(model(), item._id)).amc_rate).toMatchObject({
+          percentage: 5,
+          amount: 500, // 5% of 10,000, not 20%
+        });
+        expect(await amcTotals(amc)).toEqual([1_010_000, 200_500]);
+      },
+    );
+
+    describe.each([
+      ['missing', undefined],
+      ['0', 0],
+      ['null', null],
+    ])('AMC percentage %s', (_label, requested) => {
+      it.each(kinds)(
+        'the $kind uses the order AMC rate (20%) and rolls its amount into the AMC',
+        async ({ add, model }) => {
+          const { product, order, amc } = await seed();
+
+          const item = await add(product, order, requested as any);
+
+          expect((await h.fx.raw(model(), item._id)).amc_rate).toMatchObject({
+            percentage: 20,
+            amount: 2_000, // 20% of 10,000
+          });
+          expect(await amcTotals(amc)).toEqual([1_010_000, 202_000]); // + cost, + its own AMC amount
+        },
+      );
+    });
+
+    it('an add-on sent without an AMC percentage on an order whose own AMC rate is 0 stays at 0%', async () => {
+      const product = await h.fx.product();
+      const client = await h.fx.client();
+      const order = await h.fx.order(client, {
+        products: [product._id],
+        amc_rate: { percentage: 0, amount: 0 },
+      });
+      const amc = await h.fx.amc(client, order);
+
+      const licence = await kinds[0].add(product, order);
+
+      expect(
+        (await h.fx.raw(h.models.license, licence._id)).amc_rate,
+      ).toMatchObject({ percentage: 0, amount: 0 });
+      expect(await amcTotals(amc)).toEqual([1_010_000, 0]);
+    });
+
+    it('several add-ons sent without a percentage each add their share at the order rate', async () => {
+      const { product, order, amc } = await seed();
+
+      for (const { add } of kinds) await add(product, order);
+
+      expect(await amcTotals(amc)).toEqual([1_030_000, 206_000]); // + 3 x 10,000 on the cost, + 3 x 2,000 on the amount
+    });
+  });
+
+  // Editing an add-on re-applies the rule and moves the parent AMC by the difference.
+  describe('editing an add-on re-applies the AMC rate and moves the parent AMC by the difference', () => {
+    it('a licence whose cost changes keeps its own percentage: cost and amount of the AMC move by the difference', async () => {
+      const { product, order, amc } = await seed();
+      const licence = await h.orderService.addLicense(
+        String(order._id),
+        licenceBody(product) as any, // 5 x 10,000 at 10%
+      );
+      expect(await amcTotals(amc)).toEqual([1_050_000, 205_000]);
+
+      await h.orderService.updateLicenseById(String(licence._id), {
+        total_license: 8, // cost 80,000, no amc_percentage sent
+      } as any);
+
+      expect(
+        (await h.fx.raw(h.models.license, licence._id)).amc_rate,
+      ).toMatchObject({ percentage: 10, amount: 8_000 });
+      expect(await amcTotals(amc)).toEqual([1_080_000, 208_000]); // + 30,000 cost, + 3,000 amount
+    });
+
+    it('a licence sent with a new positive percentage uses it: the AMC amount moves by the difference, its cost stays', async () => {
+      const { product, order, amc } = await seed();
+      const licence = await h.orderService.addLicense(
+        String(order._id),
+        licenceBody(product) as any,
+      );
+
+      await h.orderService.updateLicenseById(String(licence._id), {
+        amc_percentage: 5,
+      } as any);
+
+      expect(
+        (await h.fx.raw(h.models.license, licence._id)).amc_rate,
+      ).toMatchObject({ percentage: 5, amount: 2_500 });
+      expect(await amcTotals(amc)).toEqual([1_050_000, 202_500]); // 205,000 - 5,000 + 2,500
+    });
+
+    it('a licence sent with percentage 0 falls back to the order rate (20%)', async () => {
+      const { product, order, amc } = await seed();
+      const licence = await h.orderService.addLicense(
+        String(order._id),
+        licenceBody(product) as any,
+      );
+
+      await h.orderService.updateLicenseById(String(licence._id), {
+        amc_percentage: 0,
+      } as any);
+
+      expect(
+        (await h.fx.raw(h.models.license, licence._id)).amc_rate,
+      ).toMatchObject({ percentage: 20, amount: 10_000 });
+      expect(await amcTotals(amc)).toEqual([1_050_000, 210_000]); // 205,000 - 5,000 + 10,000
+    });
+
+    it('a customization whose cost changes keeps its own percentage', async () => {
+      const { product, order, amc } = await seed();
+      const customization = await h.orderService.addCustomization(
+        String(order._id),
+        {
+          product_id: String(product._id),
+          cost: 80_000,
+          modules: [],
+          type: 'report',
+          purchased_date: istIso('2026-09-01'),
+          amc_percentage: 15,
+        } as any,
+      );
+      expect(await amcTotals(amc)).toEqual([1_080_000, 212_000]);
+
+      await h.orderService.updateCustomizationById(String(customization._id), {
+        cost: 100_000,
+      } as any);
+
+      expect(
+        (await h.fx.raw(h.models.customization, customization._id)).amc_rate,
+      ).toMatchObject({ percentage: 15, amount: 15_000 });
+      expect(await amcTotals(amc)).toEqual([1_100_000, 215_000]); // + 20,000 cost, + 3,000 amount
+    });
+
+    it('an additional service whose cost changes keeps its own percentage', async () => {
+      const { product, order, amc } = await seed();
+      const service = await h.orderService.addAdditionalService(
+        String(order._id),
+        {
+          product_id: String(product._id),
+          name: 'On-site training',
+          date: { start: istIso('2026-11-01'), end: istIso('2026-11-05') },
+          cost: 30_000,
+          payment_status: 'to_be_created',
+          amc_percentage: 10,
+        } as any,
+      );
+      expect(await amcTotals(amc)).toEqual([1_030_000, 203_000]);
+
+      await h.orderService.updateAdditionalServiceById(String(service._id), {
+        cost: 40_000,
+      } as any);
+
+      expect(
+        (await h.fx.raw(h.models.additionalService, service._id)).amc_rate,
+      ).toMatchObject({ percentage: 10, amount: 4_000 });
+      expect(await amcTotals(amc)).toEqual([1_040_000, 204_000]); // + 10,000 cost, + 1,000 amount
+    });
+
+    // Items saved before the rule have 0%. The AMC already holds their cost (50,000) and 0 amount.
+    const legacy = [
+      {
+        kind: 'licence',
+        model: () => h.models.license,
+        create: (order: any) => h.fx.license(order), // 5 x 10,000
+        edit: (id: string, amc_percentage?: number) =>
+          h.orderService.updateLicenseById(id, {
+            cost_per_license: 12_000, // cost 60,000
+            ...(amc_percentage === undefined ? {} : { amc_percentage }),
+          } as any),
+        editWithoutCostChange: (id: string) =>
+          h.orderService.updateLicenseById(id, {
+            cost_per_license: 10_000,
+            total_license: 5,
+            purchase_order_number: 'PO-1',
+          } as any),
+        // the forms always send amc_percentage (0 for an add-on without a rate of its own)
+        editLikeTheForm: (id: string, amc_percentage: number) =>
+          h.orderService.updateLicenseById(id, {
+            cost_per_license: 10_000,
+            total_license: 5,
+            purchase_order_number: 'PO-1',
+            amc_percentage,
+          } as any),
+      },
+      {
+        kind: 'customization',
+        model: () => h.models.customization,
+        create: (order: any) => h.fx.customization(order, { cost: 50_000 }),
+        edit: (id: string, amc_percentage?: number) =>
+          h.orderService.updateCustomizationById(id, {
+            cost: 60_000,
+            ...(amc_percentage === undefined ? {} : { amc_percentage }),
+          } as any),
+        editWithoutCostChange: (id: string) =>
+          h.orderService.updateCustomizationById(id, {
+            cost: 50_000,
+            title: 'Renamed',
+          } as any),
+        editLikeTheForm: (id: string, amc_percentage: number) =>
+          h.orderService.updateCustomizationById(id, {
+            cost: 50_000,
+            title: 'Renamed',
+            amc_percentage,
+          } as any),
+      },
+      {
+        kind: 'additional service',
+        model: () => h.models.additionalService,
+        create: (order: any) => h.fx.additionalService(order, { cost: 50_000 }),
+        edit: (id: string, amc_percentage?: number) =>
+          h.orderService.updateAdditionalServiceById(id, {
+            cost: 60_000,
+            ...(amc_percentage === undefined ? {} : { amc_percentage }),
+          } as any),
+        editWithoutCostChange: (id: string) =>
+          h.orderService.updateAdditionalServiceById(id, {
+            cost: 50_000,
+            name: 'Renamed',
+          } as any),
+        editLikeTheForm: (id: string, amc_percentage: number) =>
+          h.orderService.updateAdditionalServiceById(id, {
+            cost: 50_000,
+            name: 'Renamed',
+            amc_percentage,
+          } as any),
+      },
+    ];
+    const seedLegacy = async () => {
+      const product = await h.fx.product();
+      const client = await h.fx.client();
+      const order = await h.fx.order(client, { products: [product._id] });
+      const amc = await h.fx.amc(client, order, [], { total_cost: 1_050_000 });
+      return { order, amc };
+    };
+
+    it.each(legacy)(
+      'a 0% $kind whose cost changes takes the order rate (20%): the AMC moves by the new amount, nothing is counted twice',
+      async ({ create, edit, model }) => {
+        const { order, amc } = await seedLegacy();
+        const item = await create(order);
+
+        await edit(String(item._id));
+
+        expect((await h.fx.raw(model(), item._id)).amc_rate).toMatchObject({
+          percentage: 20,
+          amount: 12_000, // 20% of 60,000
+        });
+        expect(await amcTotals(amc)).toEqual([1_060_000, 212_000]); // + 10,000 cost, + 12,000 amount (old amount was 0)
+      },
+    );
+
+    it.each(legacy)(
+      'a 0% $kind edited without a change of cost or percentage keeps 0% and leaves the AMC alone',
+      async ({ create, editWithoutCostChange, model }) => {
+        const { order, amc } = await seedLegacy();
+        const item = await create(order);
+
+        await editWithoutCostChange(String(item._id));
+
+        expect((await h.fx.raw(model(), item._id)).amc_rate).toMatchObject({
+          percentage: 0,
+          amount: 0,
+        });
+        expect(await amcTotals(amc)).toEqual([1_050_000, 200_000]);
+      },
+    );
+
+    // The edit forms send amc_percentage on every save (0 when the add-on has no rate of its
+    // own). Re-pricing a legacy 0% add-on there would move its AMC amount without moving its
+    // payments, and the migration (which only selects 0% add-ons) would then skip it.
+    it.each(legacy)(
+      'a 0% $kind saved by the form with amc_percentage 0 and the same cost stays at 0% and leaves the AMC alone',
+      async ({ create, editLikeTheForm, model }) => {
+        const { order, amc } = await seedLegacy();
+        const item = await create(order);
+
+        await editLikeTheForm(String(item._id), 0);
+
+        expect((await h.fx.raw(model(), item._id)).amc_rate).toMatchObject({
+          percentage: 0,
+          amount: 0,
+        });
+        expect(await amcTotals(amc)).toEqual([1_050_000, 200_000]);
+      },
+    );
+
+    it.each(legacy)(
+      'a 0% $kind saved with a new positive percentage and the same cost is re-priced at it',
+      async ({ create, editLikeTheForm, model }) => {
+        const { order, amc } = await seedLegacy();
+        const item = await create(order);
+
+        await editLikeTheForm(String(item._id), 5);
+
+        expect((await h.fx.raw(model(), item._id)).amc_rate).toMatchObject({
+          percentage: 5,
+          amount: 2_500, // 5% of 50,000
+        });
+        expect(await amcTotals(amc)).toEqual([1_050_000, 202_500]);
+      },
+    );
+
+    it.each(legacy)(
+      'a 0% $kind saved with amc_percentage 0 and a new cost takes the order rate (20%)',
+      async ({ create, edit, model }) => {
+        const { order, amc } = await seedLegacy();
+        const item = await create(order);
+
+        await edit(String(item._id), 0);
+
+        expect((await h.fx.raw(model(), item._id)).amc_rate).toMatchObject({
+          percentage: 20,
+          amount: 12_000,
+        });
+        expect(await amcTotals(amc)).toEqual([1_060_000, 212_000]);
+      },
+    );
+
+    it('editing an add-on of an order that has no AMC still saves the item and moves nothing', async () => {
+      const product = await h.fx.product();
+      const client = await h.fx.client();
+      const order = await h.fx.order(client, { products: [product._id] });
+      const licence = await h.fx.license(order);
+
+      await h.orderService.updateLicenseById(String(licence._id), {
+        total_license: 6,
+      } as any);
+
+      expect(await h.fx.raw(h.models.license, licence._id)).toMatchObject({
+        total_license: 6,
+        amc_rate: { percentage: 20, amount: 12_000 },
+      });
+    });
+
+    it('an edited add-on is taken out of the AMC by its new share when deleted (the edit is not counted twice)', async () => {
+      const { product, order, amc } = await seed();
+      const licence = await h.orderService.addLicense(
+        String(order._id),
+        licenceBody(product) as any,
+      );
+      await h.orderService.updateLicenseById(String(licence._id), {
+        total_license: 8,
+        amc_percentage: 5,
+      } as any); // cost 80,000 at 5% = 4,000
+      expect(await amcTotals(amc)).toEqual([1_080_000, 204_000]);
+
+      await h.orderService.deleteLicenseById(String(licence._id));
+
+      expect(await amcTotals(amc)).toEqual([1_000_000, 200_000]);
+    });
+  });
+
+  it('deleting add-ons that were added without a percentage takes their share at the order rate back out of the AMC', async () => {
+    const { product, order, amc } = await seed();
     const licence = await h.orderService.addLicense(String(order._id), {
       product_id: String(product._id),
       cost_per_license: 100,
@@ -197,6 +601,7 @@ describe('Licences, customizations and additional services (OrderService)', () =
         title: 'Report pack',
         type: 'report',
         purchased_date: istIso('2026-09-01'),
+        amc_percentage: 0,
       } as any,
     );
     const service = await h.orderService.addAdditionalService(
@@ -207,20 +612,18 @@ describe('Licences, customizations and additional services (OrderService)', () =
         date: { start: istIso('2026-11-01'), end: istIso('2026-11-05') },
         cost: 2_000,
         payment_status: 'to_be_created',
+        amc_percentage: null,
       } as any,
     );
+    expect(await amcTotals(amc)).toEqual([1_005_200, 201_040]); // + 200 / 40, + 3,000 / 600, + 2,000 / 400
 
-    expect(await amcTotals(amc)).toEqual([1_005_200, 200_000]); // + 200 + 3,000 + 2,000 on the cost, + 0 on the AMC amount
-    for (const [model, doc] of [
-      [h.models.license, licence],
-      [h.models.customization, customization],
-      [h.models.additionalService, service],
-    ] as const) {
-      expect((await h.fx.raw(model, doc._id)).amc_rate).toMatchObject({
-        percentage: 0,
-        amount: 0,
-      });
-    }
+    await h.orderService.deleteLicenseById(String(licence._id));
+    expect(await amcTotals(amc)).toEqual([1_005_000, 201_000]);
+    await h.orderService.deleteCustomizationById(String(customization._id));
+    expect(await amcTotals(amc)).toEqual([1_002_000, 200_400]);
+    await h.orderService.deleteAdditionalServiceById(String(service._id));
+
+    expect(await amcTotals(amc)).toEqual([1_000_000, 200_000]);
   });
 
   describe('an order that has no AMC', () => {

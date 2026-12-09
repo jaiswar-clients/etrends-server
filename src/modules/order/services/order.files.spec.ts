@@ -2,6 +2,13 @@ import { Types } from 'mongoose';
 import { OrderService } from './order.service';
 
 const logger = { log: jest.fn(), warn: jest.fn(), error: jest.fn() };
+// OrderService.findById(orderId).select('amc_rate'): the order whose AMC rate an add-on without its own rate takes
+const findOrder = () =>
+  jest.fn().mockReturnValue({
+    select: jest.fn().mockResolvedValue({ amc_rate: { percentage: 20 } }),
+  });
+// An edit looks the add-on up first (to re-price it when the cost changes); none here, these tests are about file keys
+const findNone = () => jest.fn().mockResolvedValue(null);
 const build = (models: Record<string, any>) =>
   new (OrderService as any)(
     models.order ?? {},
@@ -75,7 +82,10 @@ describe('addLicense', () => {
           .mockResolvedValue({ _id: 'a1', total_cost: 1000, amount: 200 }),
         findByIdAndUpdate: jest.fn().mockResolvedValue({}),
       },
-      order: { findByIdAndUpdate: jest.fn().mockResolvedValue({}) },
+      order: {
+        findById: findOrder(),
+        findByIdAndUpdate: jest.fn().mockResolvedValue({}),
+      },
     });
 
     await service.addLicense('507f1f77bcf86cd799439011', {
@@ -136,7 +146,10 @@ describe('licence, customization and service file references', () => {
       .mockResolvedValue({ _id: 'a1', total_cost: 1000, amount: 200 }),
     findByIdAndUpdate: jest.fn().mockResolvedValue({}),
   };
-  const order = { findByIdAndUpdate: jest.fn().mockResolvedValue({}) };
+  const order = {
+    findById: findOrder(),
+    findByIdAndUpdate: jest.fn().mockResolvedValue({}),
+  };
 
   it('addLicense saves an absolute frontend PO URL as the bare key', async () => {
     const { rows, model } = created();
@@ -169,7 +182,7 @@ describe('licence, customization and service file references', () => {
 
   it('updateLicenseById saves absolute file URLs as bare keys', async () => {
     const findByIdAndUpdate = jest.fn().mockResolvedValue({});
-    const service = build({ license: { findByIdAndUpdate } });
+    const service = build({ license: { findById: findNone(), findByIdAndUpdate } });
 
     await service.updateLicenseById('l1', {
       cost_per_license: 1000,
@@ -210,7 +223,7 @@ describe('licence, customization and service file references', () => {
 
   it('updateCustomizationById saves absolute file URLs as bare keys', async () => {
     const findByIdAndUpdate = jest.fn().mockResolvedValue({});
-    const service = build({ customization: { findByIdAndUpdate } });
+    const service = build({ customization: { findById: findNone(), findByIdAndUpdate } });
 
     await service.updateCustomizationById('c1', {
       cost: 500,
@@ -245,7 +258,7 @@ describe('licence, customization and service file references', () => {
 
   it('updateAdditionalServiceById saves absolute file URLs as bare keys', async () => {
     const findByIdAndUpdate = jest.fn().mockResolvedValue({});
-    const service = build({ additionalService: { findByIdAndUpdate } });
+    const service = build({ additionalService: { findById: findNone(), findByIdAndUpdate } });
 
     await service.updateAdditionalServiceById('s1', {
       cost: 300,
