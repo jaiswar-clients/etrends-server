@@ -13,8 +13,10 @@
     "start:debug": "nest start --debug --watch",
     "start:prod": "node dist/main",
     "lint": "eslint \"{src,apps,libs,test}/**/*.ts\" --fix",
-    "test": "jest",
+    "test": "jest --maxWorkers=2",
     "test:watch": "jest --watch",
+    "test:unit": "jest --maxWorkers=4 --testPathIgnorePatterns '\\.int\\.spec\\.ts$' --",
+    "test:int": "jest --maxWorkers=2 --testRegex '\\.int\\.spec\\.ts$' --",
     "test:cov": "jest --coverage",
     "test:debug": "node --inspect-brk -r tsconfig-paths/register -r ts-node/register node_modules/.bin/jest --runInBand",
     "test:e2e": "jest --config ./test/jest-e2e.json",
@@ -22,6 +24,11 @@
     "backfill:pending-balance": "ts-node -r tsconfig-paths/register src/modules/order/scripts/backfill-pending-balance.ts",
     "migrate:payment-status": "ts-node -r tsconfig-paths/register src/modules/order/scripts/migrate-pending-to-to-be-created.ts",
     "migrate:standalone-terms": "ts-node -r tsconfig-paths/register src/modules/order/scripts/migrate-standalone-payment-terms.ts"
+  },
+  "config": {
+    "mongodbMemoryServer": {
+      "version": "8.0.34"
+    }
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.55.1",
@@ -71,6 +78,7 @@
     "eslint-config-prettier": "^9.0.0",
     "eslint-plugin-prettier": "^5.0.0",
     "jest": "^29.5.0",
+    "mongodb-memory-server": "^11.2.0",
     "prettier": "^3.0.0",
     "source-map-support": "^0.5.21",
     "supertest": "^7.0.0",
@@ -102,7 +110,12 @@
       "@/db/(.*)": "<rootDir>/db/$1",
       "@/libs/(.*)": "<rootDir>/libs/$1",
       "@/utils/(.*)": "<rootDir>/utils/$1",
-      "@/interceptors/(.*)": "<rootDir>/interceptors/$1"
-    }
+      "@/interceptors/(.*)": "<rootDir>/interceptors/$1",
+      "^@test/(.*)$": "<rootDir>/../test/$1"
+    },
+    "globalSetup": "<rootDir>/../test/jest.global-setup.ts",
+    "setupFiles": ["<rootDir>/../test/jest.setup-env.ts"],
+    "testTimeout": 30000,
+    "maxWorkers": 2
   }
 }
