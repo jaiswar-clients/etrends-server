@@ -18,9 +18,26 @@
  * Invoice and paid payments are never touched. Idempotent: a migrated add-on
  * has a positive rate and is not selected again.
  *
+ * Payments that already carry a licence / customization at the order rate are
+ * left alone for that add-on: createAmcPaymentsTillYear prices a payment at
+ * total_cost (base + customizations + licences) x order rate / 100, so adding
+ * the add-on's amount again would count it twice. A payment counts as "already
+ * priced" when its amc_rate_amount is within 1 rupee of
+ * total_cost x amc_rate_applied / 100 AND its total_cost holds the add-on's
+ * cost (total_cost >= order base cost + add-on cost); a payment made before the
+ * add-on existed (total_cost = base only) still gets the amount. Additional
+ * services are always added (that path leaves services out). Skipped payments
+ * are counted per order and in total in the summary.
+ *
+ * Time zone: payments are compared with the add-on date by LOCAL day, exactly
+ * as getAmcReviewByOrderId does. Run it with the same TZ as the API server
+ * (e.g. TZ=Asia/Kolkata npm run migrate:addon-amc-rate); the summary prints
+ * the time zone used. Run it right after the deploy, before users edit
+ * add-ons (an edit re-prices that add-on by itself and the script then skips it).
+ *
  * Usage (from server/):
- *   npm run migrate:addon-amc-rate                # dry run: prints, writes nothing
- *   npm run migrate:addon-amc-rate -- --apply     # writes
+ *   TZ=Asia/Kolkata npm run migrate:addon-amc-rate             # dry run: prints, writes nothing
+ *   TZ=Asia/Kolkata npm run migrate:addon-amc-rate -- --apply  # writes
  *
  * Raw collection updates (no Mongoose middleware). Take a backup (mongodump)
  * before --apply: items are written first, then the AMC, so a crash in
@@ -66,6 +83,8 @@ const UNBILLED = ['to_be_created', 'proforma', 'pending'];
 
 export interface AddonAmcMigrationSummary {
   apply: boolean;
+  /** Time zone of this process: payments are compared with the add-on date by LOCAL day. */
+  timeZone: string;
   /** found = non-deleted add-ons without a rate; updated = given the order rate (would be, in a dry run). */
   items: Record<AddonKey, { found: number; updated: number }>;
   /** Add-ons left alone, and why. */
@@ -83,10 +102,16 @@ export interface AddonAmcMigrationSummary {
     /** Increase of the AMC `amount` of the order. */
     amcAmountIncrease: number;
     paymentsTouched: number;
+    /**
+     * Unbilled payments on or after an add-on date that were left alone for a licence /
+     * customization because they are already priced at the order rate.
+     */
+    paymentsSkipped: number;
     /** Sum of what the touched (unbilled) payments grew by. */
     unbilledIncrease: number;
   }[];
   totalAmcAmountIncrease: number;
+  totalPaymentsSkipped: number;
   /** Total increase of unbilled AMC (sum over the payments touched). */
   totalUnbilledIncrease: number;
 }
@@ -103,6 +128,31 @@ const dayOf = (value: unknown): Date | null => {
 const OBJECT_ID = /^[0-9a-f]{24}$/i;
 const num = (value: unknown): number =>
   typeof value === 'number' && Number.isFinite(value) ? value : 0;
+const isNum = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isFinite(value);
+
+/** Rupees of rounding noise allowed when deciding that a payment is priced at the order rate. */
+const PRICED_TOLERANCE = 1;
+
+/**
+ * True when a payment already carries an add-on of this cost at the order rate,
+ * as createAmcPaymentsTillYear writes it: amc_rate_amount = total_cost x
+ * amc_rate_applied / 100 (within a rupee) and total_cost includes the add-on
+ * (it is at least the order's base cost plus the add-on cost).
+ */
+const pricedAtOrderRate = (
+  payment: any,
+  baseCost: number,
+  addonCost: number,
+): boolean =>
+  isNum(payment.total_cost) &&
+  isNum(payment.amc_rate_applied) &&
+  isNum(payment.amc_rate_amount) &&
+  Math.abs(
+    payment.amc_rate_amount -
+      (payment.total_cost * payment.amc_rate_applied) / 100,
+  ) <= PRICED_TOLERANCE &&
+  payment.total_cost + PRICED_TOLERANCE >= baseCost + addonCost;
 
 export async function migrateAddonAmcRate(
   db: mongo.Db,
@@ -111,6 +161,7 @@ export async function migrateAddonAmcRate(
   const { apply } = options;
   const summary: AddonAmcMigrationSummary = {
     apply,
+    timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
     items: {
       licenses: { found: 0, updated: 0 },
       customizations: { found: 0, updated: 0 },
@@ -119,6 +170,7 @@ export async function migrateAddonAmcRate(
     skipped: { invalidOrderId: 0, orderNotFound: 0, orderWithoutAmcRate: 0 },
     orders: [],
     totalAmcAmountIncrease: 0,
+    totalPaymentsSkipped: 0,
     totalUnbilledIncrease: 0,
   };
   const notDeleted = { deleted: { $ne: true } };
@@ -201,7 +253,9 @@ export async function migrateAddonAmcRate(
       .findOne({ ...notDeleted, order_id: order._id });
     let amcAmountIncrease = 0;
     let paymentsTouched = 0;
+    let paymentsSkipped = 0;
     let unbilledIncrease = 0;
+    const baseCost = num(order.base_cost);
     const paymentSets: Record<string, number> = {};
     if (amc) {
       amcAmountIncrease = changes.reduce((sum, change) => sum + change.delta, 0);
@@ -211,11 +265,21 @@ export async function migrateAddonAmcRate(
           if (typeof payment.amc_rate_amount !== 'number') return;
           const paymentDay = dayOf(payment.from_date);
           if (!paymentDay) return;
-          const growth = changes.reduce(
-            (sum, change) =>
-              change.from && change.from <= paymentDay ? sum + change.delta : sum,
-            0,
-          );
+          let growth = 0;
+          let skipped = false;
+          for (const change of changes) {
+            if (!change.from || change.from > paymentDay) continue;
+            // A licence / customization the payment already carries at the order rate: do not add it again
+            if (
+              change.key !== 'additionalservices' &&
+              pricedAtOrderRate(payment, baseCost, change.cost)
+            ) {
+              if (change.delta !== 0) skipped = true;
+              continue;
+            }
+            growth += change.delta;
+          }
+          if (skipped) paymentsSkipped++;
           if (growth === 0) return;
           paymentSets['payments.' + index + '.amc_rate_amount'] =
             payment.amc_rate_amount + growth;
@@ -252,6 +316,7 @@ export async function migrateAddonAmcRate(
 
     for (const change of changes) summary.items[change.key].updated++;
     summary.totalAmcAmountIncrease += amcAmountIncrease;
+    summary.totalPaymentsSkipped += paymentsSkipped;
     summary.totalUnbilledIncrease += unbilledIncrease;
     summary.orders.push({
       orderId,
@@ -261,6 +326,7 @@ export async function migrateAddonAmcRate(
       hasAmc: !!amc,
       amcAmountIncrease,
       paymentsTouched,
+      paymentsSkipped,
       unbilledIncrease,
     });
   }
@@ -277,6 +343,9 @@ export function formatAddonAmcMigrationSummary(
 ): string[] {
   const verb = summary.apply ? 'updated' : 'would update';
   const lines: string[] = [];
+  lines.push(
+    `  time zone: ${summary.timeZone} (payments are compared by local day: it must be the API server's, e.g. TZ=Asia/Kolkata)`,
+  );
   for (const target of TARGETS) {
     const { found, updated } = summary.items[target.key];
     lines.push(
@@ -290,7 +359,7 @@ export function formatAddonAmcMigrationSummary(
   lines.push('  per order:');
   for (const order of summary.orders) {
     lines.push(
-      `    ${order.client} (order ${order.orderId}, rate ${order.orderRate}%): add-ons ${order.items}, AMC amount +${money(order.amcAmountIncrease)}, ${order.paymentsTouched} payments ${summary.apply ? 'touched' : 'to touch'} (+${money(order.unbilledIncrease)})${order.hasAmc ? '' : ' [no AMC]'}`,
+      `    ${order.client} (order ${order.orderId}, rate ${order.orderRate}%): add-ons ${order.items}, AMC amount +${money(order.amcAmountIncrease)}, ${order.paymentsTouched} payments ${summary.apply ? 'touched' : 'to touch'} (+${money(order.unbilledIncrease)}), ${order.paymentsSkipped} already priced at the order rate (skipped)${order.hasAmc ? '' : ' [no AMC]'}`,
     );
   }
   if (summary.orders.length === 0) lines.push('    (none)');
@@ -299,6 +368,9 @@ export function formatAddonAmcMigrationSummary(
   );
   lines.push(
     `  total increase of unbilled AMC: ${money(summary.totalUnbilledIncrease)}`,
+  );
+  lines.push(
+    `  payments skipped (licence / customization already priced at the order rate): ${summary.totalPaymentsSkipped}`,
   );
   return lines;
 }

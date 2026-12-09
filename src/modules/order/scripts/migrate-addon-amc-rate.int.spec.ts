@@ -294,4 +294,136 @@ describe('migrate:addon-amc-rate (migrateAddonAmcRate)', () => {
     expect(text).toContain('4 payments');
     expect(text).toContain('total increase of unbilled AMC: 116,000');
   });
+
+  it('the summary header names the time zone of the process: payments are compared by local day, so it must match the API server', async () => {
+    await seed();
+
+    const summary = await migrateAddonAmcRate(db(), { apply: false });
+
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    expect(summary.timeZone).toBe(zone);
+    expect(formatAddonAmcMigrationSummary(summary)[0]).toContain(
+      'time zone: ' + zone,
+    );
+  });
+
+  // createAmcPaymentsTillYear prices a payment at total_cost x order rate, with
+  // total_cost = base + customizations + licences (additional services are left
+  // out). Adding the add-on's amount on top would count licences and
+  // customizations twice.
+  describe('payments already priced at the order rate (createAmcPaymentsTillYear output)', () => {
+    // Order 1,000,000 at 20%; add-ons at 0%: licence 50,000 (from 2026-05-01)
+    // -> 10,000, customization 100,000 (2026-08-01) -> 20,000, service 30,000
+    // (2026-11-01) -> 6,000.
+    const seedPriced = async (payments: any[]) => {
+      const product = await h.fx.product();
+      const client = await h.fx.client({ name: 'Priced Ltd' });
+      const order = await h.fx.order(client, { products: [product._id] });
+      const amc = await h.fx.amc(client, order, payments, {
+        total_cost: 1_150_000,
+        amount: 230_000,
+      });
+      await h.fx.license(order);
+      await h.fx.customization(order, { cost: 100_000 });
+      await h.fx.additionalService(order, { cost: 30_000 });
+      return { amc };
+    };
+    // total_cost 1,150,000 = base + licence + customization; amount = 20% of it
+    const tillYear = (from: string, to: string) =>
+      h.fx.amcPayment(from, to, 'to_be_created', 230_000, {
+        total_cost: 1_150_000,
+      });
+
+    it('is not changed for a licence or a customization, but gets the additional-service delta (that path leaves services out)', async () => {
+      const { amc } = await seedPriced([
+        tillYear('2027-01-01', '2027-04-01'),
+        tillYear('2027-04-01', '2027-07-01'),
+      ]);
+
+      const summary = await migrateAddonAmcRate(db(), { apply: true });
+
+      expect(await amounts(amc)).toEqual([236_000, 236_000]); // 230,000 + service 6,000, not + 36,000
+      expect(summary.orders[0]).toMatchObject({
+        paymentsTouched: 2,
+        paymentsSkipped: 2,
+        unbilledIncrease: 12_000,
+      });
+      expect(summary.totalPaymentsSkipped).toBe(2);
+      expect(summary.totalUnbilledIncrease).toBe(12_000);
+    });
+
+    it('a Review-shaped payment (amount = base only while total_cost includes the add-on cost) still gets every delta', async () => {
+      const { amc } = await seedPriced([
+        h.fx.amcPayment('2027-01-01', '2027-04-01', 'to_be_created', 200_000, {
+          total_cost: 1_150_000,
+        }),
+      ]);
+
+      const summary = await migrateAddonAmcRate(db(), { apply: true });
+
+      expect(await amounts(amc)).toEqual([236_000]); // 200,000 + 10,000 + 20,000 + 6,000
+      expect(summary.orders[0]).toMatchObject({
+        paymentsTouched: 1,
+        paymentsSkipped: 0,
+        unbilledIncrease: 36_000,
+      });
+      expect(summary.totalPaymentsSkipped).toBe(0);
+    });
+
+    it('a payment whose total_cost is the base only (made before the add-ons existed) still gets the delta, even though amount = total x rate', async () => {
+      const { amc } = await seedPriced([
+        h.fx.amcPayment('2027-01-01', '2027-04-01', 'to_be_created', 200_000), // total_cost 1,000,000
+      ]);
+
+      const summary = await migrateAddonAmcRate(db(), { apply: true });
+
+      expect(await amounts(amc)).toEqual([236_000]);
+      expect(summary.orders[0]).toMatchObject({ paymentsSkipped: 0 });
+    });
+
+    it('"priced" means within 1 rupee of total_cost x applied rate / 100', async () => {
+      const { amc } = await seedPriced([
+        h.fx.amcPayment(
+          '2027-01-01',
+          '2027-04-01',
+          'to_be_created',
+          230_000.9,
+          { total_cost: 1_150_000 },
+        ), // 0.90 off: priced
+        h.fx.amcPayment('2027-04-01', '2027-07-01', 'to_be_created', 229_998, {
+          total_cost: 1_150_000,
+        }), // 2 off: not priced
+      ]);
+
+      await migrateAddonAmcRate(db(), { apply: true });
+
+      expect(await amounts(amc)).toEqual([236_000.9, 265_998]);
+    });
+
+    it('billed payments are never touched and never counted as skipped; the summary counts skipped payments per order and in total, dry run and apply alike', async () => {
+      const { amc } = await seedPriced([
+        h.fx.amcPayment('2026-10-01', '2027-01-01', 'invoice', 230_000, {
+          total_cost: 1_150_000,
+        }),
+        tillYear('2027-01-01', '2027-04-01'),
+        h.fx.amcPayment('2027-04-01', '2027-07-01', 'proforma', 200_000, {
+          total_cost: 1_150_000,
+        }), // Review-shaped
+      ]);
+
+      const dry = await migrateAddonAmcRate(db(), { apply: false });
+      const applied = await migrateAddonAmcRate(db(), { apply: true });
+
+      expect(applied.orders).toEqual(dry.orders);
+      expect(applied.totalPaymentsSkipped).toBe(1);
+      expect(applied.orders[0]).toMatchObject({
+        paymentsTouched: 2,
+        paymentsSkipped: 1,
+      });
+      expect(await amounts(amc)).toEqual([230_000, 236_000, 236_000]);
+      const text = formatAddonAmcMigrationSummary(applied).join('\n');
+      expect(text).toContain('1 already priced at the order rate');
+      expect(text).toContain('payments skipped');
+    });
+  });
 });
