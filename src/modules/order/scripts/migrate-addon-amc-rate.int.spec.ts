@@ -426,4 +426,165 @@ describe('migrate:addon-amc-rate (migrateAddonAmcRate)', () => {
       expect(text).toContain('payments skipped');
     });
   });
+
+  // createAmcPaymentsTillYear also writes amc.total_cost = base + customizations
+  // + licences and amc.amount = total_cost x rate / 100. For an AMC last written
+  // by that path the licence / customization share is already inside amc.amount,
+  // so adding the delta again would count it twice.
+  describe('AMC amount already priced at the order rate (createAmcPaymentsTillYear output)', () => {
+    // Order 1,000,000 at 20%; add-ons at 0%: licence 50,000 -> 10,000,
+    // customization 100,000 -> 20,000, service 30,000 -> 6,000.
+    const seedAmc = async (
+      amcOver: any,
+      addons: { licence?: boolean; customization?: boolean; service?: boolean },
+      payments: any[] = [],
+    ) => {
+      const product = await h.fx.product();
+      const client = await h.fx.client({ name: 'Priced AMC Ltd' });
+      const order = await h.fx.order(client, { products: [product._id] });
+      const amc = await h.fx.amc(client, order, payments, amcOver);
+      if (addons.licence) await h.fx.license(order);
+      if (addons.customization) {
+        await h.fx.customization(order, { cost: 100_000 });
+      }
+      if (addons.service) await h.fx.additionalService(order, { cost: 30_000 });
+      return { amc };
+    };
+    const all = { licence: true, customization: true, service: true };
+    // total_cost 1,150,000 = base + licence + customization; amount = 20% of it
+    const tillYearAmc = {
+      total_cost: 1_150_000,
+      amount: 230_000,
+      amc_percentage: 20,
+    };
+
+    it('keeps its amount for a licence and a customization, but gets the additional-service delta (that path leaves services out)', async () => {
+      const { amc } = await seedAmc(tillYearAmc, all);
+
+      const summary = await migrateAddonAmcRate(db(), { apply: true });
+
+      const stored = await amcDoc(amc);
+      expect(stored.amount).toBe(236_000); // 230,000 + service 6,000, not + 36,000
+      expect(stored.total_cost).toBe(1_150_000);
+      expect(summary.orders[0]).toMatchObject({
+        amcAmountIncrease: 6_000,
+        amcAmountSkipped: 1,
+      });
+      expect(summary.totalAmcAmountIncrease).toBe(6_000);
+      expect(summary.totalAmcAmountSkipped).toBe(1);
+    });
+
+    it('a licence alone leaves the amount exactly as it is', async () => {
+      const { amc } = await seedAmc(tillYearAmc, { licence: true });
+
+      const summary = await migrateAddonAmcRate(db(), { apply: true });
+
+      expect((await amcDoc(amc)).amount).toBe(230_000);
+      expect(summary.orders[0]).toMatchObject({
+        amcAmountIncrease: 0,
+        amcAmountSkipped: 1,
+      });
+      expect(summary.totalAmcAmountSkipped).toBe(1);
+    });
+
+    it('an AMC whose amount covers only the base (total_cost excludes the add-on) gets every delta', async () => {
+      const { amc } = await seedAmc(
+        { total_cost: 1_000_000, amount: 200_000, amc_percentage: 20 },
+        all,
+      );
+
+      const summary = await migrateAddonAmcRate(db(), { apply: true });
+
+      expect((await amcDoc(amc)).amount).toBe(236_000); // 200,000 + 10,000 + 20,000 + 6,000
+      expect(summary.orders[0]).toMatchObject({
+        amcAmountIncrease: 36_000,
+        amcAmountSkipped: 0,
+      });
+      expect(summary.totalAmcAmountSkipped).toBe(0);
+    });
+
+    it('a Review-shaped AMC (total_cost holds the add-ons but amount is the base only) still gets every delta', async () => {
+      const { amc } = await seedAmc(
+        { total_cost: 1_150_000, amount: 200_000, amc_percentage: 20 },
+        all,
+      );
+
+      const summary = await migrateAddonAmcRate(db(), { apply: true });
+
+      expect((await amcDoc(amc)).amount).toBe(236_000);
+      expect(summary.orders[0]).toMatchObject({ amcAmountSkipped: 0 });
+    });
+
+    it('uses the order rate when the AMC has no amc_percentage, and its own amc_percentage when it has one', async () => {
+      const missing = await seedAmc(
+        { ...tillYearAmc, amc_percentage: undefined },
+        { licence: true },
+      );
+      expect((await amcDoc(missing.amc)).amc_percentage).toBeUndefined();
+
+      const summary = await migrateAddonAmcRate(db(), { apply: true });
+
+      // 1,150,000 x 20% (order rate) = 230,000: priced
+      expect((await amcDoc(missing.amc)).amount).toBe(230_000);
+      expect(summary.orders[0]).toMatchObject({ amcAmountSkipped: 1 });
+
+      // the same amount against its own 10% is not 10% of 1,150,000: not priced
+      const own = await seedAmc(
+        { ...tillYearAmc, amc_percentage: 10 },
+        { licence: true },
+      );
+      await migrateAddonAmcRate(db(), { apply: true });
+      expect((await amcDoc(own.amc)).amount).toBe(240_000); // 230,000 + licence 10,000
+    });
+
+    it('"priced" means within 1 rupee of total_cost x rate / 100', async () => {
+      const near = await seedAmc(
+        { ...tillYearAmc, amount: 230_000.9 },
+        { licence: true },
+      ); // 0.90 off: priced
+      const far = await seedAmc(
+        { ...tillYearAmc, amount: 229_998 },
+        { licence: true },
+      ); // 2 off: not priced
+
+      await migrateAddonAmcRate(db(), { apply: true });
+
+      expect((await amcDoc(near.amc)).amount).toBe(230_000.9);
+      expect((await amcDoc(far.amc)).amount).toBe(239_998);
+    });
+
+    it('is idempotent: a second run changes nothing', async () => {
+      const { amc } = await seedAmc(tillYearAmc, all, [
+        h.fx.amcPayment('2027-01-01', '2027-04-01', 'to_be_created', 230_000, {
+          total_cost: 1_150_000,
+        }),
+      ]);
+      await migrateAddonAmcRate(db(), { apply: true });
+      const afterFirst = await everything();
+      expect((await amcDoc(amc)).amount).toBe(236_000);
+
+      const second = await migrateAddonAmcRate(db(), { apply: true });
+
+      expect(await everything()).toEqual(afterFirst);
+      expect(second.orders).toEqual([]);
+      expect(second.totalAmcAmountIncrease).toBe(0);
+      expect(second.totalAmcAmountSkipped).toBe(0);
+    });
+
+    it('the summary counts the AMCs left alone per order and in total, dry run and apply alike, and prints them', async () => {
+      await seedAmc(tillYearAmc, all);
+
+      const dry = await migrateAddonAmcRate(db(), { apply: false });
+      const applied = await migrateAddonAmcRate(db(), { apply: true });
+
+      expect(applied.orders).toEqual(dry.orders);
+      expect(dry.totalAmcAmountSkipped).toBe(1);
+      expect(applied.totalAmcAmountSkipped).toBe(1);
+      const text = formatAddonAmcMigrationSummary(applied).join('\n');
+      expect(text).toContain('AMC amount already priced (skipped)');
+      expect(text).toContain(
+        'AMC amounts skipped (licence / customization already priced at the order rate): 1',
+      );
+    });
+  });
 });
