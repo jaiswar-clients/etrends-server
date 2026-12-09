@@ -64,7 +64,11 @@ import {
   refKey,
 } from '../utils/inactive-rule';
 import { withFileKeys } from '@/utils/file-key';
-import { AddonAmcRate, resolveAddonAmcRate } from '../utils/addon-amc-rate';
+import {
+  AddonAmcRate,
+  isPositiveRate,
+  resolveAddonAmcRate,
+} from '../utils/addon-amc-rate';
 
 /** AMC payment fields that hold an uploaded file. */
 const AMC_PAYMENT_FILE_FIELDS = ['invoice_document', 'purchase_order_document'];
@@ -992,11 +996,17 @@ export class OrderService {
    * An add-on is being edited: re-applies the AMC rate rule (own positive
    * percentage, else the order's) and works out how far the parent AMC moves.
    *
-   * Only a change of the cost or a percentage in the request re-prices the
-   * add-on (returns null otherwise), so editing something else of a legacy 0%
-   * add-on neither changes its rate nor the AMC; the one-time script
-   * `migrate:addon-amc-rate` fixes those. The percentage sent wins, else the
-   * add-on's stored percentage when positive, else the order's.
+   * Returns null (no change) when the cost is unchanged and the request has no
+   * percentage, or when neither the percentage sent nor the stored one is
+   * positive: the edit forms send amc_percentage on every save (0 for an add-on
+   * without a rate of its own), so saving any other field of a legacy 0% add-on
+   * must not re-price it (its AMC amount would move while its payments do not,
+   * and the one-time script `migrate:addon-amc-rate`, which only selects 0%
+   * add-ons, would then skip it). Otherwise the add-on is re-priced: the
+   * percentage sent wins, else the add-on's stored percentage when positive,
+   * else the order's. A cost change re-prices a legacy 0% add-on at the order
+   * rate; sending 0 for an add-on that has a positive rate resets it to the
+   * order rate.
    *
    * AMC total_cost and amount move by (new - old) of the add-on; nothing else
    * adjusts them on update, so this does not count anything twice.
@@ -1014,7 +1024,13 @@ export class OrderService {
   } | null> {
     const { orderId, oldCost, newCost, stored, requestedPct } = args;
     const pctSent = requestedPct !== undefined && requestedPct !== null;
-    if (newCost === oldCost && !pctSent) return null;
+    if (newCost === oldCost) {
+      if (!pctSent) return null;
+      // Nothing changes for a legacy add-on re-saved with 0 / empty: it keeps using no rate until migrated
+      if (!isPositiveRate(requestedPct) && !isPositiveRate(stored?.percentage)) {
+        return null;
+      }
+    }
 
     const amc_rate = resolveAddonAmcRate(
       pctSent ? requestedPct : stored?.percentage,

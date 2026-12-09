@@ -396,9 +396,10 @@ describe('Licences, customizations and additional services (OrderService)', () =
         kind: 'licence',
         model: () => h.models.license,
         create: (order: any) => h.fx.license(order), // 5 x 10,000
-        edit: (id: string) =>
+        edit: (id: string, amc_percentage?: number) =>
           h.orderService.updateLicenseById(id, {
             cost_per_license: 12_000, // cost 60,000
+            ...(amc_percentage === undefined ? {} : { amc_percentage }),
           } as any),
         editWithoutCostChange: (id: string) =>
           h.orderService.updateLicenseById(id, {
@@ -406,31 +407,55 @@ describe('Licences, customizations and additional services (OrderService)', () =
             total_license: 5,
             purchase_order_number: 'PO-1',
           } as any),
+        // the forms always send amc_percentage (0 for an add-on without a rate of its own)
+        editLikeTheForm: (id: string, amc_percentage: number) =>
+          h.orderService.updateLicenseById(id, {
+            cost_per_license: 10_000,
+            total_license: 5,
+            purchase_order_number: 'PO-1',
+            amc_percentage,
+          } as any),
       },
       {
         kind: 'customization',
         model: () => h.models.customization,
         create: (order: any) => h.fx.customization(order, { cost: 50_000 }),
-        edit: (id: string) =>
-          h.orderService.updateCustomizationById(id, { cost: 60_000 } as any),
+        edit: (id: string, amc_percentage?: number) =>
+          h.orderService.updateCustomizationById(id, {
+            cost: 60_000,
+            ...(amc_percentage === undefined ? {} : { amc_percentage }),
+          } as any),
         editWithoutCostChange: (id: string) =>
           h.orderService.updateCustomizationById(id, {
             cost: 50_000,
             title: 'Renamed',
+          } as any),
+        editLikeTheForm: (id: string, amc_percentage: number) =>
+          h.orderService.updateCustomizationById(id, {
+            cost: 50_000,
+            title: 'Renamed',
+            amc_percentage,
           } as any),
       },
       {
         kind: 'additional service',
         model: () => h.models.additionalService,
         create: (order: any) => h.fx.additionalService(order, { cost: 50_000 }),
-        edit: (id: string) =>
+        edit: (id: string, amc_percentage?: number) =>
           h.orderService.updateAdditionalServiceById(id, {
             cost: 60_000,
+            ...(amc_percentage === undefined ? {} : { amc_percentage }),
           } as any),
         editWithoutCostChange: (id: string) =>
           h.orderService.updateAdditionalServiceById(id, {
             cost: 50_000,
             name: 'Renamed',
+          } as any),
+        editLikeTheForm: (id: string, amc_percentage: number) =>
+          h.orderService.updateAdditionalServiceById(id, {
+            cost: 50_000,
+            name: 'Renamed',
+            amc_percentage,
           } as any),
       },
     ];
@@ -471,6 +496,57 @@ describe('Licences, customizations and additional services (OrderService)', () =
           amount: 0,
         });
         expect(await amcTotals(amc)).toEqual([1_050_000, 200_000]);
+      },
+    );
+
+    // The edit forms send amc_percentage on every save (0 when the add-on has no rate of its
+    // own). Re-pricing a legacy 0% add-on there would move its AMC amount without moving its
+    // payments, and the migration (which only selects 0% add-ons) would then skip it.
+    it.each(legacy)(
+      'a 0% $kind saved by the form with amc_percentage 0 and the same cost stays at 0% and leaves the AMC alone',
+      async ({ create, editLikeTheForm, model }) => {
+        const { order, amc } = await seedLegacy();
+        const item = await create(order);
+
+        await editLikeTheForm(String(item._id), 0);
+
+        expect((await h.fx.raw(model(), item._id)).amc_rate).toMatchObject({
+          percentage: 0,
+          amount: 0,
+        });
+        expect(await amcTotals(amc)).toEqual([1_050_000, 200_000]);
+      },
+    );
+
+    it.each(legacy)(
+      'a 0% $kind saved with a new positive percentage and the same cost is re-priced at it',
+      async ({ create, editLikeTheForm, model }) => {
+        const { order, amc } = await seedLegacy();
+        const item = await create(order);
+
+        await editLikeTheForm(String(item._id), 5);
+
+        expect((await h.fx.raw(model(), item._id)).amc_rate).toMatchObject({
+          percentage: 5,
+          amount: 2_500, // 5% of 50,000
+        });
+        expect(await amcTotals(amc)).toEqual([1_050_000, 202_500]);
+      },
+    );
+
+    it.each(legacy)(
+      'a 0% $kind saved with amc_percentage 0 and a new cost takes the order rate (20%)',
+      async ({ create, edit, model }) => {
+        const { order, amc } = await seedLegacy();
+        const item = await create(order);
+
+        await edit(String(item._id), 0);
+
+        expect((await h.fx.raw(model(), item._id)).amc_rate).toMatchObject({
+          percentage: 20,
+          amount: 12_000,
+        });
+        expect(await amcTotals(amc)).toEqual([1_060_000, 212_000]);
       },
     );
 
