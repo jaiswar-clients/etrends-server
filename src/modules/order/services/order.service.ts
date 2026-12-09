@@ -64,6 +64,7 @@ import {
   refKey,
 } from '../utils/inactive-rule';
 import { withFileKeys } from '@/utils/file-key';
+import { AddonAmcRate, resolveAddonAmcRate } from '../utils/addon-amc-rate';
 
 /** AMC payment fields that hold an uploaded file. */
 const AMC_PAYMENT_FILE_FIELDS = ['invoice_document', 'purchase_order_document'];
@@ -979,6 +980,72 @@ export class OrderService {
     }
   }
 
+  /** AMC percentage of an order, 0 when the order is missing or has none. */
+  private async orderAmcPercentage(orderId: unknown): Promise<number> {
+    const id = String(orderId ?? '');
+    if (!Types.ObjectId.isValid(id)) return 0;
+    const order = await this.orderModel.findById(id).select('amc_rate');
+    return order?.amc_rate?.percentage ?? 0;
+  }
+
+  /**
+   * An add-on is being edited: re-applies the AMC rate rule (own positive
+   * percentage, else the order's) and works out how far the parent AMC moves.
+   *
+   * Only a change of the cost or a percentage in the request re-prices the
+   * add-on (returns null otherwise), so editing something else of a legacy 0%
+   * add-on neither changes its rate nor the AMC; the one-time script
+   * `migrate:addon-amc-rate` fixes those. The percentage sent wins, else the
+   * add-on's stored percentage when positive, else the order's.
+   *
+   * AMC total_cost and amount move by (new - old) of the add-on; nothing else
+   * adjusts them on update, so this does not count anything twice.
+   */
+  private async planAddonAmcUpdate(args: {
+    orderId: unknown;
+    oldCost: number;
+    newCost: number;
+    stored?: { percentage?: number; amount?: number } | null;
+    requestedPct: unknown;
+  }): Promise<{
+    amc_rate: AddonAmcRate;
+    costDelta: number;
+    amountDelta: number;
+  } | null> {
+    const { orderId, oldCost, newCost, stored, requestedPct } = args;
+    const pctSent = requestedPct !== undefined && requestedPct !== null;
+    if (newCost === oldCost && !pctSent) return null;
+
+    const amc_rate = resolveAddonAmcRate(
+      pctSent ? requestedPct : stored?.percentage,
+      newCost,
+      await this.orderAmcPercentage(orderId),
+    );
+    return {
+      amc_rate,
+      costDelta: newCost - oldCost,
+      amountDelta: amc_rate.amount - (stored?.amount ?? 0),
+    };
+  }
+
+  /** Moves the AMC of an order by the given cost / amount difference (nothing when the order has no AMC). */
+  private async moveOrderAmc(
+    orderId: unknown,
+    costDelta: number,
+    amountDelta: number,
+  ): Promise<void> {
+    const id = String(orderId ?? '');
+    if (!Types.ObjectId.isValid(id) || (costDelta === 0 && amountDelta === 0)) {
+      return;
+    }
+    const amc = await this.amcModel.findOne({ order_id: new Types.ObjectId(id) });
+    if (!amc) return;
+    await this.amcModel.findByIdAndUpdate(amc._id, {
+      total_cost: Math.max(0, (amc.total_cost ?? 0) + costDelta),
+      amount: Math.max(0, (amc.amount ?? 0) + amountDelta),
+    });
+  }
+
   // License section
   async addLicense(orderId: string, rawBody: CreateLicenseDto) {
     const body = withFileKeys(rawBody, ITEM_FILE_FIELDS);
@@ -994,9 +1061,13 @@ export class OrderService {
 
       const cost = cost_per_license * total_license;
 
-      // Calculate line-item AMC rate
-      const amcPercentage = body.amc_percentage ?? 0;
-      const amcAmount = (cost / 100) * amcPercentage;
+      // Line-item AMC rate: its own positive percentage, else the order's (client rule 2026-12-09)
+      const { percentage: amcPercentage, amount: amcAmount } =
+        resolveAddonAmcRate(
+          body.amc_percentage,
+          cost,
+          await this.orderAmcPercentage(orderId),
+        );
 
       // Payment terms split the license cost; item-level payment fields are their summary
       const terms = buildPaymentTerms(body, cost);
@@ -1094,9 +1165,13 @@ export class OrderService {
         }),
       );
 
-      // Calculate line-item AMC rate
-      const amcPercentage = body.amc_percentage ?? 0;
-      const amcAmount = (body.cost / 100) * amcPercentage;
+      // Line-item AMC rate: its own positive percentage, else the order's (client rule 2026-12-09)
+      const { percentage: amcPercentage, amount: amcAmount } =
+        resolveAddonAmcRate(
+          body.amc_percentage,
+          body.cost,
+          await this.orderAmcPercentage(orderId),
+        );
 
       const additionalService = new this.additionalServiceModel({
         ...body,
@@ -1179,9 +1254,13 @@ export class OrderService {
         }),
       );
 
-      // Calculate line-item AMC rate
-      const amcPercentage = body.amc_percentage ?? 0;
-      const amcAmount = (cost / 100) * amcPercentage;
+      // Line-item AMC rate: its own positive percentage, else the order's (client rule 2026-12-09)
+      const { percentage: amcPercentage, amount: amcAmount } =
+        resolveAddonAmcRate(
+          body.amc_percentage,
+          cost,
+          await this.orderAmcPercentage(orderId),
+        );
 
       const customization = new this.customizationModel({
         ...body,
@@ -2923,10 +3002,31 @@ export class OrderService {
         }),
       );
 
+      // Re-apply the AMC rate rule when the cost or the percentage changes
+      const existing = await this.additionalServiceModel.findById(id);
+      const amcPlan = existing
+        ? await this.planAddonAmcUpdate({
+            orderId: existing.order_id,
+            oldCost: existing.cost ?? 0,
+            newCost: body.cost ?? existing.cost ?? 0,
+            stored: existing.amc_rate,
+            requestedPct: body.amc_percentage,
+          })
+        : null;
+
       const additionalService =
-        await this.additionalServiceModel.findByIdAndUpdate(id, body, {
-          new: true,
-        });
+        await this.additionalServiceModel.findByIdAndUpdate(
+          id,
+          amcPlan ? { ...body, amc_rate: amcPlan.amc_rate } : body,
+          { new: true },
+        );
+      if (amcPlan && additionalService) {
+        await this.moveOrderAmc(
+          existing.order_id,
+          amcPlan.costDelta,
+          amcPlan.amountDelta,
+        );
+      }
 
       this.loggerService.log(
         JSON.stringify({
@@ -2992,6 +3092,18 @@ export class OrderService {
         }),
       );
 
+      // Re-apply the AMC rate rule when the cost or the percentage changes
+      const existing = await this.customizationModel.findById(id);
+      const amcPlan = existing
+        ? await this.planAddonAmcUpdate({
+            orderId: existing.order_id,
+            oldCost: existing.cost ?? 0,
+            newCost: body.cost ?? existing.cost ?? 0,
+            stored: existing.amc_rate,
+            requestedPct: body.amc_percentage,
+          })
+        : null;
+
       const customization = await this.customizationModel.findByIdAndUpdate(
         id,
         {
@@ -3000,9 +3112,17 @@ export class OrderService {
           ...(Array.isArray(body.payment_terms)
             ? buildPaymentTerms(body, customizationBaseAmount(body))
             : {}),
+          ...(amcPlan ? { amc_rate: amcPlan.amc_rate } : {}),
         },
         { new: true },
       );
+      if (amcPlan && customization) {
+        await this.moveOrderAmc(
+          existing.order_id,
+          amcPlan.costDelta,
+          amcPlan.amountDelta,
+        );
+      }
 
       this.loggerService.log(
         JSON.stringify({
@@ -3083,6 +3203,21 @@ export class OrderService {
         );
       }
 
+      // Re-apply the AMC rate rule when the cost (rate x licences) or the percentage changes
+      const existing = await this.licenseModel.findById(id);
+      const amcPlan = existing
+        ? await this.planAddonAmcUpdate({
+            orderId: existing.order_id,
+            oldCost: (existing.rate?.amount ?? 0) * (existing.total_license ?? 0),
+            newCost:
+              (cost_per_license ?? existing.rate?.amount ?? 0) *
+              (total_license ?? existing.total_license ?? 0),
+            stored: existing.amc_rate,
+            requestedPct: body.amc_percentage,
+          })
+        : null;
+      if (amcPlan) updateObj.amc_rate = amcPlan.amc_rate;
+
       // Remove undefined fields to avoid overwriting with undefined
       Object.keys(updateObj).forEach(
         (key) => updateObj[key] === undefined && delete updateObj[key],
@@ -3101,6 +3236,13 @@ export class OrderService {
         { $set: updateObj },
         { new: true },
       );
+      if (amcPlan && license) {
+        await this.moveOrderAmc(
+          existing.order_id,
+          amcPlan.costDelta,
+          amcPlan.amountDelta,
+        );
+      }
 
       this.loggerService.log(
         JSON.stringify({
